@@ -742,8 +742,17 @@ impl LinuxPci {
         unsafe { status(nv_rs_pci_write32_irq(self.raw.as_ptr(), offset, value)) }
     }
     pub fn try_lease(&self) -> Result<Self, i32> {
-        if unsafe { nv_rs_pci_get(self.raw.as_ptr()) } {
-            Ok(Self { raw: self.raw })
+        // SAFETY: self holds the original PCI reference.
+        unsafe { Self::lease_token(self.token()) }
+    }
+
+    /// # Safety
+    /// The caller must pin the adapter through the reference acquisition.
+    /// The returned reference keeps the object alive, not the hardware.
+    pub(crate) unsafe fn lease_token(token: *mut c_void) -> Result<Self, i32> {
+        let raw = NonNull::new(token).ok_or(-19)?;
+        if unsafe { nv_rs_pci_get(raw.as_ptr()) } {
+            Ok(Self { raw })
         } else {
             Err(-19)
         }

@@ -40,6 +40,12 @@ RUST_KERNEL_FLAGS := --edition=2024 --crate-type=lib --target=$(RUST_KERNEL_TARG
     --emit=obj -C opt-level=2 -C panic=abort -C relocation-model=static \
     -C code-model=small -C target-feature=-neon,-fp-armv8,+strict-align -C force-frame-pointers=yes \
     -C overflow-checks=yes -C debuginfo=1
+# The module gate forbids Rust calls to memcpy, memmove and memset. Keep
+# ARM64 aggregate copies and fills inline without requiring SIMD or MOPS.
+RUST_KERNEL_FLAGS += \
+    -C llvm-args=-max-store-memcpy=128 \
+    -C llvm-args=-max-store-memmove=128 \
+    -C llvm-args=-max-store-memset=128
 NV_RS_KERNEL_ARM64_BTI ?= $(if $(shell grep -q '^CONFIG_ARM64_BTI_KERNEL=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
 NV_RS_KERNEL_ARM64_PAC ?= $(if $(shell grep -q '^CONFIG_ARM64_PTR_AUTH_KERNEL=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_ARM64_BTI)-$(NV_RS_KERNEL_ARM64_PAC),1-1)

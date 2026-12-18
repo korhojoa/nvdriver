@@ -1,10 +1,17 @@
 //! Kernel FFI for `/dev/nvidia-rs-uvm` (`kernel-open/nvidia/uvm_node.c`),
 //! wrapping `nv_rs_core::uvm::va_space::KernelFile` and a 5-level GV100 sysmem
-//! GPU page-table walker (`SysmemPageTree`).
+//! GPU page-table walker (`SysmemPageTree`). USB docks keep the same tree
+//! layout in local VRAM with a CPU shadow of each table.
+#[cfg(not(nv_rs_edu_guest))]
+#[path = "usb_dock_tables.rs"]
+mod usb_dock_tables;
+
 use crate::kernel_vec::KernelVec;
+use crate::pci::LinuxPci;
 use crate::rmapi_node;
 #[cfg(not(nv_rs_edu_guest))]
 use crate::rmapi_node::pci_dma_retained_on_exit as gpu_dma_retained;
+use core::cell::Cell;
 use core::ffi::{c_char, c_void};
 use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
@@ -82,6 +89,181 @@ unsafe extern "C" {
     fn nv_rs_uvm_eager_budget_bytes() -> u64;
     fn nv_rs_rmapi_node_trylock() -> i32;
     fn nv_rs_rmapi_node_unlock();
+    fn nv_rs_usb_mirror_add(
+        pci: *mut c_void,
+        space: u64,
+        gpu_id: u32,
+        va: u64,
+        len: u64,
+        token: u64,
+        start_page: u64,
+        phys: u64,
+        wc_off: u64,
+    ) -> i32;
+    fn nv_rs_usb_mirror_take(
+        space: u64,
+        va: u64,
+        len: u64,
+        phys: *mut u64,
+        bytes: *mut u64,
+        gpu_id: *mut u32,
+    ) -> bool;
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl SysmemPageTree {
+    // A replacement may have the same bus address. Keep the old PCI
+    // object pinned so even reuse of its allocation cannot match here.
+    fn owns_usb_binding(&self, gpu_id: u32, pci: *mut c_void) -> bool {
+        gpu_id == self.gpu_id && self.usb_pci.as_ref().is_some_and(|p| p.token() == pci)
+    }
+
+    fn usb_gpu(&self) -> Option<&'static mut crate::ga10x::Ga10xGpu> {
+        crate::ga10x::get(self.gpu_id).filter(|gpu| self.owns_usb_binding(self.gpu_id, gpu.pci))
+    }
+
+    // RM clears or recycles its handle before final invalidation. The
+    // root shadow is private, stable across vector growth and live until
+    // after the registry drain. Its address never leaves the kernel.
+    fn usb_space_key(&self) -> Option<u64> {
+        self.pages
+            .as_slice()
+            .first()
+            .map(|root| root.cpu.addr() as u64)
+    }
+
+    fn usb_free_backing(&self, phys: u64, bytes: u64) {
+        if let Some(gpu) = self.usb_gpu() {
+            gpu.mem.free(phys, bytes);
+        }
+    }
+
+    // One slot suffices: a failed invalidate blocks the next map and a
+    // failed table store blocks the entire tree. No allocation on error.
+    fn usb_hold_rollback(&mut self, phys: u64, bytes: u64) {
+        if self.usb_io_failed.get() || self.tlb_rollback_pending {
+            self.usb_rollback = Some((phys, bytes));
+        }
+    }
+
+    fn usb_reclaim_rollback(&mut self) {
+        if let Some((phys, bytes)) = self.usb_rollback.take() {
+            self.usb_free_backing(phys, bytes);
+        }
+    }
+
+    // Drain host metadata even if a failed rollback still owns the VRAM.
+    fn usb_mirror_release(&self, va: u64, len: u64) {
+        let Some(space) = self.usb_space_key() else {
+            return;
+        };
+        let (mut phys, mut bytes, mut gpu_id) = (0u64, 0u64, 0u32);
+        while unsafe { nv_rs_usb_mirror_take(space, va, len, &mut phys, &mut bytes, &mut gpu_id) } {
+            if gpu_id == self.gpu_id && self.usb_rollback != Some((phys, bytes)) {
+                self.usb_free_backing(phys, bytes);
+            }
+        }
+    }
+}
+
+fn can_map_2m(va: u64, pa: u64, remaining: u64) -> bool {
+    (va | pa) & (PAGE_2M - 1) == 0 && remaining >= PAGE_2M
+}
+
+/// Behind the USB dock the GPU cannot reach host memory: map a host range to a
+/// video-memory mirror that the submission pump keeps in step
+/// (`rmapi_node.c`, `nv_rs_dock_probe_submit`).
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(clippy::too_many_arguments)]
+fn map_usb_mirror(
+    tree: &mut SysmemPageTree,
+    token: u64,
+    start_page: u64,
+    base: u64,
+    length: u64,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+) -> NvStatus {
+    let Some(space) = tree.usb_space_key() else {
+        return status::INVALID_STATE;
+    };
+    if tree.usb_rollback.is_some() {
+        return status::INVALID_STATE;
+    }
+    let Some(gpu) = tree.usb_gpu() else {
+        return status::INVALID_STATE;
+    };
+    let pci = gpu.pci;
+    // Prefer large pages and combine contiguous leaf stores on fallback.
+    let huge = can_map_2m(base, 0, length);
+    let Some((phys, wc_off)) = gpu
+        .mem
+        .alloc_usb_mirror(length, if huge { PAGE_2M } else { PAGE_4K })
+    else {
+        return status::NO_MEMORY;
+    };
+    // The driver copies only the ranges a submission names: the rest must not show earlier contents.
+    if !crate::gsp_route::zero_video_on(gpu, phys, length) {
+        gpu.mem.free(phys, length);
+        return status::NO_MEMORY;
+    }
+    let mut mapped = 0u64;
+    let mut failure = None;
+    tree.begin_usb_tables();
+    while mapped < length {
+        let (va, pa) = (base + mapped, phys + mapped);
+        if can_map_2m(va, pa, length - mapped) {
+            match tree.write_pte_2m(va, mmu_v2::make_pte_4k_kind(pa, true, prot, cached, kind)) {
+                HugeMapResult::Mapped => {
+                    mapped += PAGE_2M;
+                    continue;
+                }
+                HugeMapResult::NoMemory => {
+                    failure = Some(status::NO_MEMORY);
+                    break;
+                }
+                HugeMapResult::HasSubtable => {}
+            }
+        }
+        if !tree.map_page_4k_kind(va, pa, true, prot, cached, kind) {
+            failure = Some(status::NO_MEMORY);
+            break;
+        }
+        mapped += PAGE_4K;
+    }
+    // Publish the mirror only after its last USB transfer completes.
+    tree.finish_usb_tables();
+    if tree.usb_io_failed.get() {
+        failure = Some(status::NO_MEMORY);
+    }
+    let added = failure.is_none()
+        && unsafe {
+            nv_rs_usb_mirror_add(
+                pci,
+                space,
+                tree.gpu_id,
+                base,
+                length,
+                token,
+                start_page,
+                phys,
+                wc_off,
+            )
+        } == 0;
+    if failure.is_none() && !added {
+        failure = Some(status::NO_MEMORY);
+    }
+    let st = finish_or_rollback_external_map(tree, base, mapped, failure);
+    if st != status::OK {
+        tree.usb_hold_rollback(phys, length);
+        if added {
+            tree.usb_mirror_release(base, length);
+        } else if tree.usb_rollback.is_none() {
+            tree.usb_free_backing(phys, length);
+        }
+    }
+    st
 }
 
 const MAX_RANGES: usize = FILE_RANGES;
@@ -111,6 +293,7 @@ const EOPNOTSUPP: i32 = -95;
 struct PtPage {
     phys: u64,
     cpu: *mut c_void,
+    usb_wc_offset: u64,
     /// For a directory (levels 0-3): the index in `pages` of the table under each of its
     /// [`SysmemPageTree::child_slots`] slots, 0 for none (index 0 is the root, never a child).
     /// Stock's `uvm_page_directory_t::entries[]` (580.178.04 uvm_mmu.h:166-169), allocated
@@ -153,6 +336,14 @@ struct SysmemPageTree {
     owner: usize,
     gpu_id: u32,
     dev: *mut c_void,
+    usb_pci: Option<LinuxPci>,
+    /// Once the dock cannot update a live table, keep it until ordinary
+    /// directory retirement can confirm the GPU no longer uses it.
+    usb_io_failed: Cell<bool>,
+    #[cfg(not(nv_rs_edu_guest))]
+    usb_tables: usb_dock_tables::TableWrites,
+    #[cfg(not(nv_rs_edu_guest))]
+    usb_rollback: Option<(u64, u64)>,
     root_phys: u64,
     /// Every table of the tree, the root first. A table stays until [`Self::destroy`], so a
     /// directory's child index ([`PtPage::children`]) never goes stale.
@@ -186,6 +377,12 @@ impl SysmemPageTree {
             owner: 0,
             gpu_id: 0,
             dev: ptr::null_mut(),
+            usb_pci: None,
+            usb_io_failed: Cell::new(false),
+            #[cfg(not(nv_rs_edu_guest))]
+            usb_tables: usb_dock_tables::TableWrites::new(),
+            #[cfg(not(nv_rs_edu_guest))]
+            usb_rollback: None,
             root_phys: 0,
             pages: KernelVec::new(),
             semaphore_pools: KernelVec::new(),
@@ -226,49 +423,82 @@ impl SysmemPageTree {
         } else {
             ptr::null_mut()
         };
-        let mut phys = 0u64;
-        let mut cpu: *mut c_void = ptr::null_mut();
-        let mut coherent = false;
-        if unsafe { nv_rs_uvm_alloc_pt_page_for_dev(self.dev, &mut phys, &mut cpu, &mut coherent) }
-            != 0
-        {
-            free_children(pending_split.cast());
-            free_children(children);
-            return None;
-        }
-        let Some(idx) = self.pages.push(PtPage {
-            phys,
-            cpu,
-            children,
-            pending_split,
-            level,
-            coherent,
-        }) else {
-            unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys, coherent) };
+        let Some((phys, cpu, coherent, usb_wc_offset)) = self.alloc_table_storage() else {
             free_children(pending_split.cast());
             free_children(children);
             return None;
         };
-        Some(idx)
+        let page = PtPage {
+            phys,
+            cpu,
+            usb_wc_offset,
+            children,
+            pending_split,
+            level,
+            coherent,
+        };
+        let index = self.pages.push(page);
+        if index.is_none() {
+            self.release_page(&page);
+        }
+        index
+    }
+
+    fn release_devices(&mut self) {
+        if !self.dev.is_null() {
+            unsafe { nv_rs_uvm_dev_put(self.dev) };
+            self.dev = ptr::null_mut();
+        }
+        self.usb_pci = None;
+        self.gpu_id = 0;
+    }
+
+    fn alloc_table_storage(&self) -> Option<(u64, *mut c_void, bool, u64)> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.usb_pci.is_some() {
+            if !self.drain_usb_tables() {
+                return None;
+            }
+            let gpu = self.usb_gpu()?;
+            let (phys, window_offset) = gpu.mem.alloc_usb_uvm_table()?;
+            let cpu = unsafe { nv_rs_uvm_kvzalloc(PAGE_4K as usize) };
+            if cpu.is_null() {
+                gpu.mem.free(phys, PAGE_4K);
+                return None;
+            }
+            return Some((phys, cpu, false, window_offset));
+        }
+        let mut phys = 0;
+        let mut cpu = ptr::null_mut();
+        let mut coherent = false;
+        (unsafe { nv_rs_uvm_alloc_pt_page_for_dev(self.dev, &mut phys, &mut cpu, &mut coherent) }
+            == 0)
+            .then_some((phys, cpu, coherent, 0))
     }
 
     fn init(&mut self, token: u64, gpu_id: u32, rm_space_id: u64) -> bool {
         self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
         self.v3 = v3_tables(gpu_id);
+        self.gpu_id = gpu_id;
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(gpu) = crate::ga10x::get(gpu_id).filter(|gpu| gpu.mem.usb_dock()) {
+            // The published GPU pins its PCI object during acquisition.
+            let Ok(binding) = (unsafe { LinuxPci::lease_token(gpu.pci) }) else {
+                self.release_devices();
+                return false;
+            };
+            self.usb_pci = Some(binding);
+        }
         if let Some(root) = self.alloc_page(0) {
             self.token = token;
             self.rm_space_id = rm_space_id;
             self.gsp_backed = crate::ga10x::is_ga10x(gpu_id);
             self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
-            self.gpu_id = gpu_id;
             self.root_phys = self.pages.as_slice()[root].phys;
             self.active = true;
             true
         } else {
-            if !self.dev.is_null() {
-                unsafe { nv_rs_uvm_dev_put(self.dev) };
-                self.dev = ptr::null_mut();
-            }
+            self.release_devices();
             false
         }
     }
@@ -307,17 +537,28 @@ impl SysmemPageTree {
     }
 
     fn pde(&self, phys: u64) -> u64 {
+        let video = self.usb_pci.is_some();
         if self.v3 {
-            mmu_v3::make_single_pde(Some((phys, false)), false)
+            mmu_v3::make_single_pde(Some((phys, video)), false)
         } else {
-            mmu_v2::make_single_pde(phys, false)
+            mmu_v2::make_single_pde(phys, video)
         }
     }
 
     /// Frees one table's DMA page and child/pending arrays.
-    fn release_page(dev: *mut c_void, page: &PtPage) {
-        if !page.cpu.is_null() {
-            unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys, page.coherent) };
+    fn release_page(&self, page: &PtPage) {
+        if self.usb_pci.is_none() {
+            if !page.cpu.is_null() {
+                unsafe {
+                    nv_rs_uvm_free_pt_page_for_dev(self.dev, page.cpu, page.phys, page.coherent)
+                };
+            }
+        } else {
+            #[cfg(not(nv_rs_edu_guest))]
+            if let Some(gpu) = self.usb_gpu() {
+                gpu.mem.free(page.phys, PAGE_4K);
+            }
+            unsafe { nv_rs_uvm_kvfree(page.cpu) };
         }
         free_children(page.pending_split.cast());
         free_children(page.children);
@@ -331,14 +572,18 @@ impl SysmemPageTree {
             return;
         }
         if let Some(page) = self.pages.pop() {
-            Self::release_page(self.dev, &page);
+            self.release_page(&page);
         }
     }
 
     fn destroy(&mut self, pools: &mut SemaphorePoolTable) {
-        let dev = self.dev;
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.usb_pci.is_some() {
+            self.usb_mirror_release(0, u64::MAX);
+            self.usb_reclaim_rollback();
+        }
         for page in self.pages.iter() {
-            Self::release_page(dev, page);
+            self.release_page(page);
         }
         self.pages.clear_and_free();
         for mapping in self.semaphore_pools.iter().flatten() {
@@ -353,14 +598,11 @@ impl SysmemPageTree {
         self.tlb_rollback_pending = false;
         self.pdb_detached = false;
         self.quarantine_unset_pending = false;
-        if !dev.is_null() {
-            unsafe { nv_rs_uvm_dev_put(dev) };
-            self.dev = ptr::null_mut();
-        }
+        self.release_devices();
         self.token = 0;
         self.rm_space_id = 0;
         self.gsp_backed = false;
-        self.gpu_id = 0;
+        self.usb_io_failed.set(false);
         self.root_phys = 0;
         self.active = false;
         self.globals_mapped = false;
@@ -458,7 +700,9 @@ impl SysmemPageTree {
             }
             if current(self.token).is_some_and(|(id, root)| {
                 id == self.rm_space_id
-                    && root.is_none_or(|root| root.sysmem && root.address == self.root_phys)
+                    && root.is_none_or(|root| {
+                        root.sysmem == self.usb_pci.is_none() && root.address == self.root_phys
+                    })
             }) {
                 let result = unset(self.token);
                 if result != status::OK {
@@ -552,8 +796,82 @@ impl SysmemPageTree {
         mmu_v2::dir_child(self.children(parent), slot, self.pages.len())
     }
 
-    fn write64(&self, page_idx: usize, offset: u32, val: u64) {
+    #[cfg(not(nv_rs_edu_guest))]
+    fn send_usb_table(&self, span: usb_dock_tables::TableSpan) -> bool {
+        let Some(binding) = self.usb_pci.as_ref() else {
+            return false;
+        };
+        let Some(page) = self.pages.as_slice().get(span.table) else {
+            return false;
+        };
+        let Some(offset) = page.usb_wc_offset.checked_add(u64::from(span.start)) else {
+            return false;
+        };
+        // SAFETY: the tree lock pins each shadow. TableWrites only hands
+        // back initialized, aligned stores in this page, in walk order.
+        unsafe {
+            let words = page.cpu.cast::<u8>().add(span.start as usize).cast::<u32>();
+            crate::ga10x_mem::Ga10xMem::write_usb_uvm_table(
+                binding.token(),
+                offset,
+                words,
+                (span.end - span.start) / 4,
+            )
+        }
+    }
+
+    fn drain_usb_tables(&self) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        if !self.usb_tables.drain(|span| self.send_usb_table(span)) {
+            self.usb_io_failed.set(true);
+        }
+        !self.usb_io_failed.get()
+    }
+
+    // Only the USB transport buffers consecutive leaves. End the span
+    // before every invalidation, rollback or return to the caller.
+    fn begin_usb_tables(&self) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.usb_pci.is_some() {
+            self.usb_tables.begin();
+        }
+    }
+
+    fn finish_usb_tables(&self) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.usb_pci.is_some() {
+            self.usb_tables.end();
+            return self.drain_usb_tables();
+        }
+        true
+    }
+
+    // A level-three slot can contain a leaf or a directory pointer.
+    // Only the leaf writer can opt into USB combining on that level.
+    fn write64(&self, page_idx: usize, offset: u32, val: u64, _large_leaf: bool) {
         if let Some(page) = self.pages.as_slice().get(page_idx) {
+            #[cfg(not(nv_rs_edu_guest))]
+            if self.usb_pci.is_some() {
+                // Only leaf stores can wait. The walk reads directory entries
+                // synchronously. An I/O failure prevents further publication.
+                if !self.usb_io_failed.get()
+                    && !self.usb_tables.store(
+                        page_idx,
+                        offset,
+                        page.level == 4 || (_large_leaf && page.level == 3),
+                        || unsafe {
+                            ptr::write_volatile(
+                                page.cpu.cast::<u8>().add(offset as usize).cast::<u64>(),
+                                val,
+                            );
+                        },
+                        |span| self.send_usb_table(span),
+                    )
+                {
+                    self.usb_io_failed.set(true);
+                }
+                return;
+            }
             unsafe {
                 nv_rs_uvm_write64_for_dev(self.dev, page.cpu, page.phys, page.coherent, offset, val)
             };
@@ -562,6 +880,13 @@ impl SysmemPageTree {
 
     fn write64_batch(&self, page_idx: usize, first_offset: u32, vals: &[u64]) {
         if vals.is_empty() {
+            return;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.usb_pci.is_some() {
+            for (i, &val) in vals.iter().enumerate() {
+                self.write64(page_idx, first_offset + 8 * i as u32, val, false);
+            }
             return;
         }
         if let Some(page) = self.pages.as_slice().get(page_idx) {
@@ -581,6 +906,13 @@ impl SysmemPageTree {
 
     fn zero64_batch(&self, page_idx: usize, first_offset: u32, count: u32) {
         if count == 0 {
+            return;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.usb_pci.is_some() {
+            for i in 0..count {
+                self.write64(page_idx, first_offset + 8 * i, 0, false);
+            }
             return;
         }
         if let Some(page) = self.pages.as_slice().get(page_idx) {
@@ -630,7 +962,7 @@ impl SysmemPageTree {
             return None;
         }
         let pde = self.pde(self.pages.as_slice()[child].phys);
-        self.write64(parent, u32::from(slot) * 8, pde);
+        self.write64(parent, u32::from(slot) * 8, pde, false);
         Some(child)
     }
 
@@ -657,7 +989,11 @@ impl SysmemPageTree {
         #[cfg(not(nv_rs_edu_guest))]
         let pte = crate::gsp_route::ga10x_kind(self.gpu_id, pte);
         let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
-        match pde0_split::write_2m(&mut entry, pte) {
+        let result = pde0_split::write_2m(&mut entry, pte);
+        if self.usb_io_failed.get() {
+            return HugeMapResult::NoMemory;
+        }
+        match result {
             Write2m::Written => HugeMapResult::Mapped,
             Write2m::HasTable => HugeMapResult::HasSubtable,
         }
@@ -689,7 +1025,19 @@ impl SysmemPageTree {
     /// with the TLB invalidates `tlb` allows; when it allows none, or one does not complete, the PTE is not written,
     /// every page of the window keeps its translation, and the result is `false`.
     fn write_pte_4k_in(&mut self, va: u64, pte: u64, tlb: SplitTlb) -> bool {
-        if !self.active {
+        if self.usb_pci.is_none() || tlb == SplitTlb::Locked {
+            return self.write_pte_4k_locked(va, pte, tlb);
+        }
+        if tlb != SplitTlb::TryLock || unsafe { nv_rs_rmapi_node_trylock() } == 0 {
+            return false;
+        }
+        let written = self.write_pte_4k_locked(va, pte, SplitTlb::Locked);
+        unsafe { nv_rs_rmapi_node_unlock() };
+        written
+    }
+
+    fn write_pte_4k_locked(&mut self, va: u64, pte: u64, tlb: SplitTlb) -> bool {
+        if !self.active || self.usb_io_failed.get() {
             return false;
         }
         let (i3, i2, i1, i0, ip) = self.indices(va);
@@ -711,7 +1059,7 @@ impl SysmemPageTree {
         matches!(
             pde0_split::write_4k(&mut entry, ip, pte),
             Write4k::Written | Write4k::Split
-        )
+        ) && !self.usb_io_failed.get()
     }
 
     /// Writes `ptes` (already converted via `ga10x_kind` if applicable) into contiguous 4 KiB
@@ -845,6 +1193,7 @@ impl SysmemPageTree {
         if !self.active {
             return;
         }
+        self.begin_usb_tables();
         let mut cur = 0u64;
         while cur < length {
             let va = base.wrapping_add(cur);
@@ -878,6 +1227,7 @@ impl SysmemPageTree {
                 cur = cur.saturating_add(n * PAGE_4K);
             }
         }
+        self.finish_usb_tables();
     }
 
     fn pending_split_slot(&self, p0: usize, slot: u16) -> bool {
@@ -928,11 +1278,20 @@ impl SysmemPageTree {
         self.tlb_rollback_pending || self.pdb_detached || self.quarantine_unset_pending
     }
 
+    fn confirmed_tree_invalidation(&mut self) {
+        self.clear_all_pending_splits();
+        self.tlb_rollback_pending = false;
+        #[cfg(not(nv_rs_edu_guest))]
+        self.usb_reclaim_rollback();
+    }
+
     fn flush_tlb_checked(&mut self) -> Result<(), NvStatus> {
+        if !self.drain_usb_tables() {
+            return Err(status::INVALID_STATE);
+        }
         let res = unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) };
         if res.is_ok() {
-            self.clear_all_pending_splits();
-            self.tlb_rollback_pending = false;
+            self.confirmed_tree_invalidation();
         }
         res
     }
@@ -945,6 +1304,9 @@ impl SysmemPageTree {
     }
 
     fn ensure_ready(&mut self) -> Result<(), NvStatus> {
+        if self.usb_io_failed.get() {
+            return Err(status::INVALID_STATE);
+        }
         self.ensure_tlb_clean()?;
         if self.pdb_detached || self.quarantine_unset_pending {
             return Err(status::INVALID_STATE);
@@ -1054,6 +1416,12 @@ impl Pde0Entry for Pde0Slot<'_> {
 
     fn write_2m(&mut self, pte: u64) {
         let off = self.offset();
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.tree.usb_pci.is_some() {
+            self.tree.write64(self.p0, off, pte, true);
+            self.tree.write64(self.p0, off + 8, 0, true);
+            return;
+        }
         self.tree.write64_batch(self.p0, off, &[pte, 0]);
     }
 
@@ -1068,12 +1436,13 @@ impl Pde0Entry for Pde0Slot<'_> {
     }
 
     fn write_pte(&mut self, table: usize, index: u16, pte: u64) {
-        self.tree.write64(table, u32::from(index) * 8, pte);
+        self.tree.write64(table, u32::from(index) * 8, pte, false);
     }
 
     fn clear(&mut self) {
-        let off = self.offset();
-        self.tree.zero64_batch(self.p0, off, 2);
+        // Both callers clear a leaf without a child. Split invalidation
+        // drains outstanding USB writes before it touches the TLB.
+        self.write_2m(0);
     }
 
     fn write_pde(&mut self, table: usize) {
@@ -1086,6 +1455,12 @@ impl Pde0Entry for Pde0Slot<'_> {
         // the small half is laid out as a single PDE of the tree's format
         let pde = self.tree.pde(self.tree.pages.as_slice()[table].phys);
         let off = self.offset();
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.tree.usb_pci.is_some() {
+            self.tree.write64(self.p0, off, 0, false);
+            self.tree.write64(self.p0, off + 8, pde, false);
+            return;
+        }
         self.tree.write64_batch(self.p0, off, &[0, pde]);
     }
 
@@ -1102,11 +1477,13 @@ impl Pde0Entry for Pde0Slot<'_> {
 
     fn invalidate(&mut self) -> bool {
         // `begin_split` holds `nv_rs_rmapi_lock` for the split (taken by the caller, or tried here)
+        if !self.tree.drain_usb_tables() {
+            return false;
+        }
         let ok =
             unsafe { rmapi_node::flush_gpu_tlb_completed(self.tree.gpu_id, self.tree.root_phys) };
         if ok {
-            self.tree.clear_all_pending_splits();
-            self.tree.tlb_rollback_pending = false;
+            self.tree.confirmed_tree_invalidation();
         }
         ok
     }
@@ -1209,10 +1586,7 @@ fn map_peer_bar1(
     };
     let mut cur = 0u64;
     while cur < length {
-        if (base + cur) & (PAGE_2M - 1) == 0
-            && (bus + cur) & (PAGE_2M - 1) == 0
-            && length - cur >= PAGE_2M
-        {
+        if can_map_2m(base + cur, bus + cur, length - cur) {
             // Peer BAR1 is PCIe MMIO: use SYSTEM_NON_COHERENT_MEMORY (aperture=3) so SM reads
             // do not issue coherent snoops that stall/return 0xFFFFFFFF (#522).
             let pte = mmu_v2::make_pte_sys_non_coherent_4k_kind(
@@ -1301,6 +1675,14 @@ fn alloc_tree(
 }
 
 fn rm_system_root_in_use(id: u64, gpu: u32, root: u64) -> bool {
+    // A dock's GSP channels can retain a VRAM page directory after the UVM
+    // handle closes. A system-root lookup does not account for those channels.
+    #[cfg(not(nv_rs_edu_guest))]
+    if let Some(gpu) = crate::ga10x::get(gpu).filter(|gpu| gpu.mem.usb_dock()) {
+        if crate::ga10x_objects::has_live_channels(gpu) {
+            return true;
+        }
+    }
     unsafe { rmapi_node::uvm_system_root_in_use(id, gpu, root) }
 }
 
@@ -1723,7 +2105,13 @@ impl Backend for KernelUvmBackend {
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
         let st = unsafe {
-            rmapi_node::set_vaspace_page_directory(client, handle, Some(tree.root_phys), false)
+            rmapi_node::set_vaspace_page_directory_full(
+                client,
+                handle,
+                Some(tree.root_phys),
+                512,
+                tree.usb_pci.is_none(),
+            )
         };
         if st == status::OK {
             tree.pdb_detached = false;
@@ -1903,6 +2291,7 @@ impl Backend for KernelUvmBackend {
                 return Ok(st);
             }
             let mut mapped_bytes = 0u64;
+            tree.begin_usb_tables();
             let map_res = unsafe {
                 rmapi_node::visit_video_range(
                     memory.client,
@@ -1941,10 +2330,7 @@ impl Backend for KernelUvmBackend {
                         while seg_off < seg_len {
                             let va = base + cur + seg_off;
                             let phys = seg_phys + seg_off;
-                            if (va & (PAGE_2M - 1)) == 0
-                                && (phys & (PAGE_2M - 1)) == 0
-                                && (seg_len - seg_off) >= PAGE_2M
-                            {
+                            if can_map_2m(va, phys, seg_len - seg_off) {
                                 let pte = if is_peer_vram {
                                     mmu_v2::make_pte_peer_4k_kind(phys, pid, prot, cached, kind)
                                 } else {
@@ -1985,6 +2371,7 @@ impl Backend for KernelUvmBackend {
                     },
                 )
             };
+            tree.finish_usb_tables();
             return Ok(finish_or_rollback_external_map(
                 tree,
                 base,
@@ -1999,6 +2386,19 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_ARGUMENT);
         }
         let start_page = offset / PAGE_4K;
+        #[cfg(not(nv_rs_edu_guest))]
+        if tree.usb_pci.is_some() {
+            return Ok(map_usb_mirror(
+                tree,
+                token_or_vram,
+                start_page,
+                base,
+                length,
+                prot,
+                cached,
+                kind,
+            ));
+        }
         let gpu_id = tree.gpu_id;
         let result =
             map_external_sysmem_batched(tree, base, length, prot, cached, kind, |start, out| {
@@ -2054,6 +2454,10 @@ impl Backend for KernelUvmBackend {
             if let Err(st) = tree.flush_tlb_checked() {
                 tree.tlb_rollback_pending = true;
                 return Ok(st);
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            if tree.usb_pci.is_some() {
+                tree.usb_mirror_release(base, length);
             }
         }
         Ok(status::OK)
@@ -2145,11 +2549,13 @@ impl Backend for KernelUvmBackend {
             resource.descriptor >> 63 == 0,
         );
         let pages = resource.size / PAGE_4K;
+        tree.begin_usb_tables();
         for i in 0..pages {
             if !tree.write_pte_4k(
                 va + i * PAGE_4K,
                 mmu_v2::channel_resource_pte(resource.id, descriptor + i * PAGE_4K, video),
             ) {
+                tree.finish_usb_tables();
                 if i > 0 {
                     for j in 0..i {
                         tree.unmap_page_4k(va + j * PAGE_4K);
@@ -2158,6 +2564,9 @@ impl Backend for KernelUvmBackend {
                 }
                 return Ok(status::NO_MEMORY);
             }
+        }
+        if !tree.finish_usb_tables() {
+            return Ok(status::NO_MEMORY);
         }
         unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         Ok(status::OK)
@@ -2170,9 +2579,11 @@ impl Backend for KernelUvmBackend {
         size: u64,
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
+            tree.begin_usb_tables();
             for i in 0..(size / PAGE_4K) {
                 tree.unmap_page_4k(va + i * PAGE_4K);
             }
+            tree.finish_usb_tables();
         }
         Ok(())
     }
@@ -2267,14 +2678,19 @@ impl Backend for KernelUvmBackend {
             return Ok(status::NO_MEMORY);
         };
         let pool = &mut table.pools.as_mut_slice()[pool_idx];
+        tree.begin_usb_tables();
         for index in 0..pool.pages.len() {
             let cpu = pool.pages.as_slice()[index];
             let va = base + index as u64 * PAGE_4K;
             let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
             if dma == 0 || !tree.map_page_4k(va, dma, false, protection, cached) {
+                tree.finish_usb_tables();
                 return Ok(status::NO_MEMORY);
             }
             tree.reference_semaphore_pool(mapping_slot, pool_idx, pool);
+        }
+        if !tree.finish_usb_tables() {
+            return Ok(status::NO_MEMORY);
         }
         unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         Ok(status::OK)
@@ -3493,6 +3909,236 @@ fn retire_page_trees(
 mod tests {
     use super::*;
 
+    // The host kernel fixture links this endpoint in place of PCI I/O.
+    // Use the fixture's real page allocator and the production walker.
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+    }
+
+    #[derive(Default)]
+    struct TablePort {
+        pci: *mut c_void,
+        calls: Vec<(u64, Vec<u32>)>,
+        fail: bool,
+    }
+
+    std::thread_local! { static TEST_PORT: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) }; }
+
+    #[unsafe(export_name = "nv_rs_pci_bar1_wc_write_words")]
+    unsafe extern "C" fn table_port_write(
+        pci: *mut c_void,
+        offset: u64,
+        words: *const u32,
+        count: u32,
+    ) -> i32 {
+        assert!(!TEST_PORT.get().is_null());
+        let port = unsafe { &mut *TEST_PORT.get().cast::<TablePort>() };
+        assert_eq!(port.pci, pci);
+        let data = unsafe { slice::from_raw_parts(words, count as usize) };
+        port.calls.push((offset, data.to_vec()));
+        if port.fail {
+            -5
+        } else {
+            0
+        }
+    }
+
+    #[test]
+    fn usb_table_walk_combines_leaves_and_rejects_failed_unmap() {
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        let base = 0x7f57e00000;
+        for va in [base, base + PAGE_2M] {
+            assert!(tree.write_pte_4k(va, 0));
+        }
+        let mut offsets = Vec::new();
+        for (i, page) in tree.pages.as_mut_slice().iter_mut().enumerate() {
+            page.usb_wc_offset = (1 + i as u64) * PAGE_4K;
+            if page.level == 4 {
+                offsets.push(page.usb_wc_offset);
+            }
+        }
+        assert_eq!(offsets.len(), 2);
+        let mut port = TablePort {
+            pci: unsafe { fixture_pci_create() },
+            ..Default::default()
+        };
+        tree.usb_pci = Some(unsafe { LinuxPci::lease_token(port.pci) }.unwrap());
+        TEST_PORT.set(ptr::from_mut(&mut port).cast());
+        let large = base + 2 * PAGE_2M;
+        tree.begin_usb_tables();
+        for i in 0..3 {
+            assert!(matches!(
+                tree.write_pte_2m(large + i * PAGE_2M, (i << 17) | 1),
+                HugeMapResult::Mapped
+            ));
+        }
+        assert!(tree.finish_usb_tables());
+        assert_eq!(port.calls.len(), 1);
+        assert_eq!(
+            port.calls[0].1,
+            [1, 0, 0, 0, 0x20001, 0, 0, 0, 0x40001, 0, 0, 0]
+        );
+        tree.unmap_range(large, 3 * PAGE_2M);
+        assert_eq!(port.calls.len(), 2);
+        assert_eq!(port.calls[1], (port.calls[0].0, vec![0; 12]));
+        port.calls.clear();
+        tree.begin_usb_tables();
+        for i in 0..513 {
+            assert!(tree.write_pte_4k(base + PAGE_4K * i, 0x1234_5678_0000_0000 + i * 2));
+        }
+        assert_eq!(port.calls.len(), 1);
+        assert!(tree.finish_usb_tables());
+        assert_eq!(port.calls.len(), 2);
+        assert_eq!(port.calls[0].0, offsets[0]);
+        assert_eq!(port.calls[0].1.len(), 1024);
+        for (i, word) in port.calls[0].1.chunks_exact(2).enumerate() {
+            assert_eq!(word, [2 * i as u32, 0x12345678]);
+        }
+        assert_eq!(port.calls[1], (offsets[1], vec![1024, 0x12345678]));
+        tree.unmap_range(base + PAGE_4K, 2 * PAGE_4K);
+        assert_eq!(port.calls[2], (offsets[0] + 8, vec![0; 4]));
+        assert_eq!(read_pte(&tree, base + PAGE_4K), 0);
+        assert_eq!(read_pte(&tree, base + 3 * PAGE_4K), 0x1234_5678_0000_0006);
+        port.fail = true;
+        tree.unmap_range(base, PAGE_2M + PAGE_4K);
+        assert_eq!(port.calls[3], (offsets[0], vec![0; 1024]));
+        assert_eq!(tree.ensure_ready(), Err(status::INVALID_STATE));
+        assert_eq!(tree.flush_tlb_checked(), Err(status::INVALID_STATE));
+        assert_eq!(read_pte(&tree, base + PAGE_2M), 0x1234_5678_0000_0400);
+        assert_eq!(port.calls.len(), 4);
+        TEST_PORT.set(ptr::null_mut());
+        tree.usb_pci = None;
+        assert_eq!(unsafe { fixture_pci_close(port.pci) }, 0);
+        tree.destroy(&mut SemaphorePoolTable::new());
+    }
+
+    std::thread_local! {
+        static EXPECTED_DRAIN: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    #[unsafe(export_name = "nv_rs_usb_mirror_take")]
+    extern "C" fn fixture_mirror_drain(
+        space: u64,
+        va: u64,
+        len: u64,
+        _: *mut u64,
+        _: *mut u64,
+        _: *mut u32,
+    ) -> bool {
+        assert_eq!(EXPECTED_DRAIN.take(), Some(space));
+        assert_eq!((va, len), (0, u64::MAX));
+        false
+    }
+
+    #[test]
+    fn usb_space_survives_rm_detach_until_the_root_retires() {
+        let mut pools = SemaphorePoolTable::new();
+        let mut trees = [SysmemPageTree::new(), SysmemPageTree::new()];
+        for tree in &mut trees {
+            tree.active = true;
+            tree.token = 0xc1d0_0001_5c00_0038;
+            let pci = unsafe { fixture_pci_create() };
+            tree.usb_pci = Some(unsafe { LinuxPci::lease_token(pci) }.unwrap());
+            // Match the USB shadow allocator. The fixture's native DMA
+            // pages have a different release function.
+            let cpu = unsafe { nv_rs_uvm_kvzalloc(PAGE_4K as usize) };
+            assert!(!cpu.is_null());
+            assert_eq!(
+                tree.pages.push(PtPage {
+                    phys: PAGE_4K,
+                    cpu,
+                    usb_wc_offset: 0,
+                    children: ptr::null_mut(),
+                    pending_split: ptr::null_mut(),
+                    level: 0,
+                    coherent: false,
+                }),
+                Some(0)
+            );
+        }
+        let space = trees[0].usb_space_key().unwrap();
+        assert_ne!(trees[1].usb_space_key(), Some(space));
+        trees[0].finish_va_space_removal(status::OK, &mut pools, |_, _, _| true, |_, _| panic!());
+        assert_eq!(trees[0].token, 0);
+        assert_eq!(trees[0].usb_space_key(), Some(space));
+        trees[0].usb_io_failed.set(true);
+        trees[0].usb_hold_rollback(0x5afa00000, 0x10001000);
+        for tree in &mut trees {
+            let pci = tree.usb_pci.as_ref().unwrap().token();
+            EXPECTED_DRAIN.set(tree.usb_space_key());
+            tree.destroy(&mut pools);
+            assert_eq!(tree.usb_space_key(), None);
+            assert_eq!(tree.usb_rollback, None);
+            assert_eq!(EXPECTED_DRAIN.get(), None);
+            assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        }
+    }
+
+    #[test]
+    fn usb_failed_map_retains_even_the_first_uncertain_table_write() {
+        let mut tree = SysmemPageTree::new();
+        let (phys, len) = (0x5afa00000, 0x10001000);
+        tree.usb_hold_rollback(phys, len);
+        assert_eq!(tree.usb_rollback, None);
+        tree.usb_io_failed.set(true);
+        assert_eq!(
+            finish_or_rollback_external_map_with(
+                &mut tree,
+                0x7f57e00000,
+                0,
+                Some(status::NO_MEMORY),
+                |_| panic!()
+            ),
+            status::NO_MEMORY
+        );
+        tree.usb_hold_rollback(phys, len);
+        assert_eq!(tree.ensure_ready(), Err(status::INVALID_STATE));
+        assert_eq!(tree.flush_tlb_checked(), Err(status::INVALID_STATE));
+        assert_eq!(tree.usb_rollback, Some((phys, len)));
+    }
+
+    #[test]
+    fn usb_binding_survives_tree_growth_and_refuses_a_replacement_at_the_same_address() {
+        let original = unsafe { fixture_pci_create() };
+        let replacement = unsafe { fixture_pci_create() };
+        assert!(!replacement.is_null() && replacement != original);
+        let mut trees = KernelVec::new();
+        let mut tree = SysmemPageTree::new();
+        tree.gpu_id = 73;
+        tree.usb_pci = Some(unsafe { LinuxPci::lease_token(original) }.unwrap());
+        assert_eq!(trees.push(tree), Some(0));
+        let capacity = trees.cap();
+        assert!(trees.reserve(capacity));
+        let tree = &mut trees.as_mut_slice()[0];
+        assert!(tree.owns_usb_binding(73, original));
+        assert!(!tree.owns_usb_binding(73, replacement));
+        assert!(!tree.owns_usb_binding(74, original));
+        assert_eq!(unsafe { fixture_pci_close(original) }, -16);
+        tree.release_devices();
+        assert!(!tree.owns_usb_binding(73, original));
+        assert_eq!(unsafe { fixture_pci_close(original) }, 0);
+        assert_eq!(unsafe { fixture_pci_close(replacement) }, 0);
+        trees.clear_and_free();
+    }
+
+    #[test]
+    fn usb_mirror_short_tail_keeps_aligned_prefix() {
+        // Captured pinned allocation, one 4 KiB page past 256 MiB.
+        let (va, pa, len) = (0x7f57e00000, 0x5afa00000, 0x10001000);
+        for offset in (0..len - PAGE_4K).step_by(PAGE_2M as usize) {
+            assert!(can_map_2m(va + offset, pa + offset, len - offset));
+        }
+        assert!(!can_map_2m(va + len - PAGE_4K, pa + len - PAGE_4K, PAGE_4K));
+        assert!(can_map_2m(va, pa, PAGE_2M));
+        assert!(!can_map_2m(va + PAGE_4K, pa, len));
+        assert!(!can_map_2m(va, pa + PAGE_4K, len));
+        // A subtable can force the first 4 KiB fallback.
+        assert!(!can_map_2m(va + PAGE_4K, pa + PAGE_4K, len - PAGE_4K));
+    }
+
     fn add_reference(pools: &mut SemaphorePoolTable, index: usize, tree: &mut SysmemPageTree) {
         let slot = tree.semaphore_pool_slot(index).unwrap();
         tree.reference_semaphore_pool(slot, index, &mut pools.pools.as_mut_slice()[index]);
@@ -4282,7 +4928,9 @@ mod tests {
         tree.tlb_rollback_pending = false;
         assert!(tree.is_quarantined());
         assert_eq!(tree.ensure_ready(), Err(status::INVALID_STATE));
-        assert!(!retry_live_quarantine_unset(&mut tree, |_, _, _| status::BUSY_RETRY));
+        assert!(!retry_live_quarantine_unset(&mut tree, |_, _, _| {
+            status::BUSY_RETRY
+        }));
         assert!(tree.quarantine_unset_pending);
         assert!(retry_live_quarantine_unset(&mut tree, |_, _, _| status::OK));
         assert!(tree.pdb_detached);
@@ -4292,15 +4940,13 @@ mod tests {
         // clear `quarantine_unset_pending` so live-quarantine retry never runs on `token == 0`.
         tree.pdb_detached = false;
         tree.quarantine_unset_pending = true;
-        tree.finish_va_space_removal(
-            status::OK,
-            &mut pools,
-            |_, _, _| true,
-            |_, _| Ok(()),
-        );
+        tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _| true, |_, _| Ok(()));
         assert!(!tree.quarantine_unset_pending);
         assert_eq!(tree.hold, TreeHold::PendingRootRetirement);
-        assert!(retry_live_quarantine_unset(&mut tree, |_, _, _| unreachable!()));
+        assert!(retry_live_quarantine_unset(
+            &mut tree,
+            |_, _, _| unreachable!()
+        ));
 
         tree.hold = TreeHold::Unstopped;
         tree.token = (0xc1d0_0001u64 << 32) | 0x5c00_0038u64;
@@ -4308,7 +4954,10 @@ mod tests {
         assert!(!tree.close_owner(&mut pools, |_, _| Ok(())));
         assert!(!tree.quarantine_unset_pending);
         assert_eq!(tree.hold, TreeHold::Kept);
-        assert!(retry_live_quarantine_unset(&mut tree, |_, _, _| unreachable!()));
+        assert!(retry_live_quarantine_unset(
+            &mut tree,
+            |_, _, _| unreachable!()
+        ));
 
         // Confirmed UNSET detaches the PDB: clearing tlb_rollback_pending alone does NOT reopen
         // the VA space (`ensure_ready` still rejects until `pdb_detached` is cleared by rebind).
@@ -4413,6 +5062,12 @@ mod tests {
         assert_eq!(st, nv_rs_core::rmapi::status::TIMEOUT);
         assert_eq!(read_pte(&tree, va), 0);
         assert!(tree.tlb_rollback_pending);
+
+        tree.usb_hold_rollback(0x40_0000, PAGE_4K);
+        assert_eq!(tree.usb_rollback, Some((0x40_0000, PAGE_4K)));
+        tree.confirmed_tree_invalidation();
+        assert_eq!(tree.usb_rollback, None);
+        assert_eq!(tree.ensure_ready(), Ok(()));
 
         // Partial map failure followed by failed rollback flush also blocks further tree use.
         assert!(tree.write_pte_4k(va, pte));

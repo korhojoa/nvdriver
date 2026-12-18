@@ -10,6 +10,9 @@
 #include <asm/barrier.h>
 #include "gsp_dma_adapter.h"
 #include "pci_adapter.h"
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
+#include "usb_dock_adapter.h"
+#endif
 
 extern void *nv_rs_pci_pdev(struct nv_rs_pci *p);
 
@@ -85,6 +88,69 @@ void nv_rs_gsp_radix3_abandon_pci(void *handle)
 		r->pci = NULL;
 	}
 }
+
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
+/*
+ * Behind the USB dock the GPU reaches only the dock's SRAM. The radix3 tables
+ * go there at bus address `table_bus` (level 0, level 1, then level 2 pages)
+ * and data page i points into the SRAM ring at `ring_bus` + (i * 4 KiB mod
+ * `ring_bytes`), which nv_rs_gsp_radix3_usb_stream fills while the booter
+ * reads. `out` receives the table pages; returns their size or -errno.
+ */
+long nv_rs_gsp_radix3_usb_tables(void *handle, u64 table_bus, u64 ring_bus,
+				 u64 ring_bytes, u8 *out, size_t out_len)
+{
+	struct nv_rs_gsp_radix3 *r = handle;
+	size_t pages, i, bytes;
+	u64 *t = (u64 *)out;
+
+	if (!r || !out || !ring_bytes)
+		return -EINVAL;
+	pages = (r->num_data << PAGE_SHIFT) >> NV_GSP_PAGE_SHIFT;
+	bytes = (2 + r->num_lvl2) * NV_GSP_PAGE_SIZE;
+	if (r->num_lvl1 != 1 || out_len < bytes)
+		return -EFBIG;
+	memset(out, 0, bytes);
+	t[0] = table_bus + NV_GSP_PAGE_SIZE;
+	for (i = 0; i < r->num_lvl2; ++i)
+		t[512 + i] = table_bus + (2 + i) * NV_GSP_PAGE_SIZE;
+	for (i = 0; i < pages; ++i)
+		t[1024 + i] = ring_bus + (i * NV_GSP_PAGE_SIZE) % ring_bytes;
+	return bytes;
+}
+
+static bool radix3_usb_fill(void *ctx, size_t off, u8 *dst, size_t n)
+{
+	struct nv_rs_gsp_radix3 *r = ctx;
+
+	while (n) {
+		size_t hp = off >> PAGE_SHIFT, po = off & (PAGE_SIZE - 1);
+		size_t c = min_t(size_t, n, PAGE_SIZE - po);
+
+		if (hp >= r->num_data || !r->data_pages[hp])
+			return false;
+		memcpy(dst, (u8 *)page_address(r->data_pages[hp]) + po, c);
+		dst += c;
+		off += c;
+		n -= c;
+	}
+	return true;
+}
+
+/* Streams the image through the SRAM ring; BAR0 `start_off` = `start_val` starts the booter. */
+int nv_rs_gsp_radix3_usb_stream(void *handle, u32 ring_off, u32 ring_bytes,
+				u32 start_off, u32 start_val)
+{
+	struct nv_rs_gsp_radix3 *r = handle;
+
+	if (!r || !r->pci)
+		return -EINVAL;
+	return nv_rs_usb_dock_gsp_stream(r->dev ? to_pci_dev(r->dev) : NULL,
+					 ring_off, ring_bytes,
+					 r->num_data << PAGE_SHIFT,
+					 radix3_usb_fill, r, start_off, start_val);
+}
+#endif
 
 int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 			   size_t fw_len, u64 *out_lvl0_dma, void **out_handle)

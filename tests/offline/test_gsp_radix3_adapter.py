@@ -1,9 +1,10 @@
 """Exercise actual Radix3 C adapter with mock host memory/DMA primitives."""
+
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PRELUDE = r"""
@@ -196,19 +197,35 @@ class Radix3AdapterTests(unittest.TestCase):
     def run_fixture(self, mode):
         # An explicit source override lets reviewers run the identical fixture
         # against a pinned master revision or a locally mutated candidate.
-        source_path = Path(os.environ.get(
-            "NV_GSP_RADIX3_SOURCE", ROOT / "kernel-open/nvidia/gsp_dma_adapter.c"))
+        source_path = Path(
+            os.environ.get(
+                "NV_GSP_RADIX3_SOURCE", ROOT / "kernel-open/nvidia/gsp_dma_adapter.c"
+            )
+        )
         source = source_path.read_text()
-        source = source[source.index("#define NV_GSP_PAGE_SHIFT"):
-                        source.index("struct nv_rs_gsp_queue {")]
+        source = source[
+            source.index("#define NV_GSP_PAGE_SHIFT") : source.index(
+                "struct nv_rs_gsp_queue {"
+            )
+        ]
         with tempfile.TemporaryDirectory() as d:
             p = Path(d)
             (p / "fixture.c").write_text(PRELUDE + source + MAIN)
             for shift in (12, 14, 16):
                 with self.subTest(host_page_shift=shift):
-                    subprocess.run([os.environ.get("CC", "cc"), "-std=c11",
-                                    "-O2", f"-DPAGE_SHIFT={shift}", str(p / "fixture.c"),
-                                    "-o", str(p / "fixture")], check=True)
+                    subprocess.run(
+                        [
+                            os.environ.get("CC", "cc"),
+                            "-std=c11",
+                            "-O2",
+                            "-DNV_RS_PCI_HOST_FIXTURE",
+                            f"-DPAGE_SHIFT={shift}",
+                            str(p / "fixture.c"),
+                            "-o",
+                            str(p / "fixture"),
+                        ],
+                        check=True,
+                    )
                     subprocess.run([str(p / "fixture"), mode], check=True)
 
     def test_page_layout_copy_and_all_partial_failures(self):

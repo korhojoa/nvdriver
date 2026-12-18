@@ -8356,9 +8356,88 @@ pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
         .filter(|d| *d != 0)
 }
 
-/// Zeroes newly allocated video memory of a GA10x GPU. `None`: not one.
+/// Behind the USB dock the CPU writes video memory at about 4 MB/s: ranges above
+/// `USB_DOCK_CPU_ZERO` are zeroed by the copy engine (`usb_dock_scrub`). Without a scrub channel the
+/// CPU zeroes up to `USB_DOCK_CPU_ZERO_MAX` (about 0.5 s) and larger ranges are refused.
+const USB_DOCK_CPU_ZERO: u64 = 64 << 10;
+const USB_DOCK_CPU_ZERO_MAX: u64 = 2 << 20;
+
+/// Zeroes video memory of a GA10x GPU. `None`: not one; `Some(false)`: not zeroed (the caller
+/// fails the allocation).
 pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
-    ga10x::get(gpu).map(|g| crate::ga10x_scrub::zero_vram(g, phys, bytes).is_ok())
+    ga10x::get(gpu).map(|g| zero_video_on(g, phys, bytes))
+}
+
+pub(crate) fn zero_video_on(g: &mut ga10x::Ga10xGpu, phys: u64, bytes: u64) -> bool {
+    if !g.mem.usb_dock() {
+        return crate::ga10x_scrub::zero_vram(g, phys, bytes).is_ok();
+    }
+    if bytes > USB_DOCK_CPU_ZERO {
+        if let Some(ok) = crate::usb_dock_scrub::zero(g, phys, bytes) {
+            return ok;
+        }
+        if bytes > USB_DOCK_CPU_ZERO_MAX {
+            crate::ga10x_gsp::error(
+                g.pci,
+                b"usb dock: no copy-engine scrub, allocation refused (address, bytes)\0",
+                phys,
+                bytes,
+                0,
+                0,
+            );
+            return false;
+        }
+    }
+    g.mem.zero(phys, bytes).is_ok()
+}
+
+/// Copy-engine copy on a GPU behind the USB dock (`usb_dock_scrub::copy`), for the submission pump:
+/// physical addresses, `*_sys` a bus address (the dock SRAM). 0: copied; 1: no copy channel;
+/// -1: the copy did not complete. The caller holds the RM API node's lock.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_usb_dock_ce_copy(
+    gpu: u32,
+    dst: u64,
+    dst_sys: bool,
+    src: u64,
+    src_sys: bool,
+    bytes: u64,
+) -> i32 {
+    dock_copy_range(gpu, dst, dst_sys, src, src_sys, bytes, 1)
+}
+
+pub(crate) fn dock_copy_range(
+    gpu: u32,
+    dst: u64,
+    dst_sys: bool,
+    src: u64,
+    src_sys: bool,
+    bytes: u64,
+    windows: u64,
+) -> i32 {
+    let Some(g) = ga10x::get(gpu).filter(|g| g.mem.usb_dock()) else {
+        return 1;
+    };
+    match crate::usb_dock_scrub::copy(g, dst, dst_sys, src, src_sys, bytes, windows) {
+        None => 1,
+        Some(true) => 0,
+        Some(false) => -1,
+    }
+}
+
+/// Starts a copy from video memory to the dock SRAM that ends with the write making the dock send
+/// it (`usb_dock_scrub::copy_out`); the caller armed the SRAM read. 0: started; 1: no copy channel;
+/// -1: not started. The caller holds the RM API node's lock.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_usb_dock_ce_copy_out(gpu: u32, sram: u64, src: u64, bytes: u64) -> i32 {
+    let Some(g) = ga10x::get(gpu).filter(|g| g.mem.usb_dock()) else {
+        return 1;
+    };
+    match crate::usb_dock_scrub::copy_out(g, sram, src, bytes) {
+        None => 1,
+        Some(true) => 0,
+        Some(false) => -1,
+    }
 }
 
 /// CE scrubber is up and may own scrub-on-free. `false` for a non-GA10x gpu.

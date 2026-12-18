@@ -19,6 +19,40 @@ struct device *nv_rs_pci_device(struct nv_rs_pci *pci);
 void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci);
+/* GPU behind the USB dock (usb_dock_adapter.c): video memory and the dock's SRAM. */
+/* Owned by the PCI instance. The USB pump lock serializes access. */
+struct nv_rs_dock_stats {
+    u32 sync, wb, skip, done, acq;
+    /* BAR writes and reads (count, bytes, ns), kicks (count, entries, ns)
+     * and GP_GET reads (count, ns). */
+    u64 bar[2][3], kick[3], get[2], fwd_ns, wb_ns, runs;
+};
+struct nv_rs_dock_binding {
+    unsigned long maps;
+    int batch_error, error;
+    bool client_rejected, stopped;
+};
+struct nv_rs_dock_stage {
+    struct nv_rs_dock_stats stats;
+    struct nv_rs_dock_binding binding;
+    struct nv_rs_dock_wc *wc;
+    void *buf;
+    u32 copies, busy;
+};
+struct nv_rs_dock_stage *nv_rs_pci_usb_stage(struct nv_rs_pci *pci);
+bool nv_rs_pci_is_usb(struct nv_rs_pci *pci);
+int nv_rs_pci_usb_vram_write(struct nv_rs_pci *pci, u64 vram_off, const u8 *src, u64 len);
+int nv_rs_pci_usb_queue(struct nv_rs_pci *pci, void *ctx, int (*run)(void *, void *));
+int nv_rs_pci_usb_pipe(struct nv_rs_pci *pci, void *ctx, int (*run)(void *, void *));
+int nv_rs_pci_usb_sram_write(struct nv_rs_pci *pci, u32 off, const u8 *src, u64 len);
+int nv_rs_pci_usb_sram_read(struct nv_rs_pci *pci, u32 off, u8 *dst, u64 len);
+/* An SRAM read the GPU starts (usb_dock_adapter.c): begin arms it; finish always ends it. */
+int nv_rs_pci_usb_sram_read_begin(struct nv_rs_pci *pci, u32 off, u64 len);
+int nv_rs_pci_usb_sram_read_finish(struct nv_rs_pci *pci, u32 off, u8 *dst, u64 len, bool go);
+int nv_rs_pci_usb_msi_arm(struct nv_rs_pci *pci, bool on);
+int nv_rs_pci_usb_bar_rw32(struct nv_rs_pci *pci, int bar, u64 off, u32 *v, bool write);
+int nv_rs_pci_usb_wc_window(struct nv_rs_pci *pci, u64 *base, u64 *bytes);
+int nv_rs_pci_usb_wc_block(struct nv_rs_pci *pci, u64 rel, void *buf, u64 n, bool write);
 /* Internal mapping metadata only. Caller retains the PCI lease throughout use;
  * mapped is this driver's kernel mapping, never a userspace-visible address. */
 int nv_rs_pci_bar0_info(struct nv_rs_pci *,u64 *mapped,u64 *physical,u64 *bytes);
@@ -79,6 +113,7 @@ int nv_rs_pci_bar1_zero(struct nv_rs_pci *pci, u64 offset, u64 bytes);
 int nv_rs_pci_bar1_wc_map(struct nv_rs_pci *pci, u64 offset, u64 bytes);
 void nv_rs_pci_bar1_wc_unmap(struct nv_rs_pci *pci);
 int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *pci, u64 rel_off, u64 *value);
+int nv_rs_pci_usb_wc_read32(struct nv_rs_pci *pci, u64 rel, u32 *value);
 int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *pci, u64 rel_off, u64 value);
 int nv_rs_pci_bar1_wc_write_words(struct nv_rs_pci *pci, u64 rel_off, const u32 *words, u32 count);
 int nv_rs_pci_bar1_wc_fill32(struct nv_rs_pci *pci, u64 rel_off, u32 value, u32 count);

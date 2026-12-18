@@ -59,6 +59,28 @@ mod ga10x_mem;
 mod ga10x_objects;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x_scrub;
+use nv_rs_core::{heapsort_by_key, le};
+#[cfg(not(nv_rs_edu_guest))]
+mod usb_dock_batch;
+mod usb_dock_config;
+mod usb_dock_layout;
+mod usb_dock_completion;
+mod usb_dock_method;
+mod usb_dock_mirror;
+mod usb_dock_packet;
+mod usb_dock_pump;
+mod usb_dock_recovery;
+mod usb_dock_semaphore;
+mod usb_dock_worker;
+mod usb_dock_writeback;
+mod usb_dock_transport;
+mod usb_dock_upload;
+#[cfg(not(nv_rs_edu_guest))]
+mod usb_dock_scrub;
+#[cfg(not(nv_rs_edu_guest))]
+mod usb_dock_io;
+#[cfg(not(nv_rs_edu_guest))]
+mod usb_dock_stage;
 #[allow(dead_code)]
 mod gpu;
 #[allow(dead_code)]

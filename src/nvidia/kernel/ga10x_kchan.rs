@@ -83,6 +83,9 @@ pub(crate) struct KernelCeChannel {
     pub pb_token: u64,
     pub pb_cpu: *mut u32,
     pub pb_bytes: u32,
+    /// Channel buffer in kernel-side VRAM ([`KchanConfig::channel_in_video`]): its physical
+    /// address, 0 otherwise. The CPU writes it through `Ga10xMem`, not `pb_cpu`.
+    pub pb_video: u64,
 }
 
 impl KernelCeChannel {
@@ -100,6 +103,7 @@ impl KernelCeChannel {
             || self.mthd != 0
             || self.notifier != 0
             || self.pb_token != 0
+            || self.pb_video != 0
     }
 
     /// Volatile 32-bit write into the channel buffer at 4-byte-aligned offset `off` with
@@ -171,6 +175,9 @@ pub(crate) struct KchanConfig {
     pub slot: fn(&mut Ga10xGpu) -> &mut KernelCeChannel,
     pub pick_ce: fn(&mut Ga10xGpu) -> Result<u32, Fail>,
     pub notes: KchanNotes,
+    /// Whether the channel buffer goes to kernel-side VRAM instead of OS pages (a GPU that cannot
+    /// reach system memory, such as one behind the USB dock). Needs `geometry.userd_page: None`.
+    pub channel_in_video: bool,
 }
 
 /// Failed build step with its RM status or negative errno.
@@ -480,6 +487,22 @@ fn alloc_memory(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     ch(g, cfg).notifier = notifier;
 
     let pages = u64::from(geo.channel_pages);
+    if cfg.channel_in_video {
+        if geo.userd_page.is_some() {
+            return Err(Fail::errno(Step::ChannelBuffer, EINVAL));
+        }
+        // `Ga10xMem::alloc` returns zeroed memory.
+        let pa = g
+            .mem
+            .alloc(pages << 12, 0x1000)
+            .ok_or(Fail::errno(Step::ChannelBuffer, ENOMEM))?;
+        let s = ch(g, cfg);
+        s.pb_video = pa;
+        s.pb_bytes = u32::try_from(pages << 12)
+            .unwrap_or(u32::MAX)
+            .min(geo.channel_size);
+        return Ok(());
+    }
     let mut token = 0u64;
     let st =
         unsafe { nv_rs_rmapi_os_alloc_pages(pages, 0x1000, false, geo.channel_cache, &mut token) };
@@ -599,10 +622,18 @@ fn map(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     let err = |e: i32| Fail::errno(Step::Map, e);
     let geo = &cfg.spec.geometry;
     let s = ch(g, cfg);
-    let (root, token, notifier) = (s.vas_root, s.pb_token, s.notifier);
+    let (root, token, notifier, video) = (s.vas_root, s.pb_token, s.notifier, s.pb_video);
     let mut runs = PageRuns::new(geo.pb_va);
     let (mut first, mut count) = (0u64, 0u64);
     for i in 0..u64::from(geo.channel_pages) {
+        if video != 0 {
+            g.mem
+                .map4k(root, geo.pb_va + (i << 12), video + (i << 12), false)
+                .map_err(err)?;
+            first = video;
+            count = 1;
+            continue;
+        }
         let mut dma = 0u64;
         let st = unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, token, i, &mut dma) };
         if st != 0 {
@@ -657,8 +688,13 @@ fn token(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     g.sys.write(addr + 14, &rec[14..]).map_err(err)?;
     let s = ch(g, cfg);
     s.token = token;
+    let video = s.pb_video;
     if let Some(word) = cfg.spec.geometry.zero_word {
-        s.pb_write(word, 0).map_err(err)?;
+        if video != 0 {
+            g.mem.wr32(video + u64::from(word), 0);
+        } else {
+            s.pb_write(word, 0).map_err(err)?;
+        }
     }
     Ok(())
 }
@@ -758,6 +794,14 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<f
     if pb_token != 0 {
         unsafe { nv_rs_rmapi_os_free_pages(pb_token) };
         ch(g, cfg).pb_forget();
+    }
+    let video = ch(g, cfg).pb_video;
+    if video != 0 {
+        g.mem
+            .free(video, u64::from(cfg.spec.geometry.channel_pages) << 12);
+        let s = ch(g, cfg);
+        s.pb_video = 0;
+        s.pb_bytes = 0;
     }
     g.sys.free(notifier, 0x1000);
     g.sys.free(mthd, mthd_size);

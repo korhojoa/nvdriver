@@ -6576,6 +6576,153 @@ pub(crate) unsafe fn query_object_gpu_id(client: u32, handle: u32) -> Option<u32
     node.classes.find(client, handle).map(|e| e.gpu_id)
 }
 
+// The dock has a static identity window. Once all explicit groups have USERD
+// storage, keep the low part of the heap available for new clients.
+// Never constrain a caller-specified placement or a non-dock heap.
+#[cfg(not(nv_rs_edu_guest))]
+fn dock_video_floor(base: u64, last: u64, window: u64, flags: u32, queued: bool) -> u64 {
+    use nv_rs_core::rmapi::memory::{
+        FLAG_EXTERNALLY_MANAGED, FLAG_FIXED, FLAG_MAP_NOT_REQUIRED, FLAG_USE_BEGIN_END,
+        FLAG_VIRTUAL,
+    };
+
+    if queued
+        && base < window
+        && window <= last
+        && flags
+            & (FLAG_FIXED
+                | FLAG_USE_BEGIN_END
+                | FLAG_VIRTUAL
+                | FLAG_EXTERNALLY_MANAGED
+                | FLAG_MAP_NOT_REQUIRED)
+            == FLAG_MAP_NOT_REQUIRED
+    {
+        window
+    } else {
+        base
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn dock_video_request(node: &Node, escape: u32, top: &[u8], params: &[u8]) -> Option<(u32, u64)> {
+    use nv_rs_core::{le::idx, rmapi::memory};
+
+    if escape != 0x2b
+        || top.len() < 16
+        || idx::u32(top, 12) != memory::CLASS_VIDEO
+        || params.len() < memory::PARAMS
+    {
+        return None;
+    }
+    let gpu = node.escape_target_gpu_id(escape, top, params)?;
+    let g = crate::ga10x::get(gpu)?;
+    if !g.mem.usb_dock() {
+        return None;
+    }
+    let region = node.gpus.facts(gpu)?.video?;
+    let client = idx::u32(top, 0);
+    let floor = dock_video_floor(
+        region.base,
+        region.last,
+        g.mem.bar1_mapped,
+        idx::u32(params, 8),
+        g.objs.dock_queues_bound(client),
+    );
+    (floor != region.base).then_some((gpu, floor))
+}
+
+// Out of line: inlined, the closure call took the x86_64 frame of
+// nv_rs_rmapi_execute over the 1024-byte kernel stack frame limit.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn with_dock_video_region<T>(
+    node: &mut Node,
+    placement: Option<(u32, u64)>,
+    execute: impl FnOnce(&mut Node) -> T,
+) -> T {
+    // The node mutex covers the entire request. Scope the transport's
+    // heap to this allocation only, including error returns. Restore it
+    // before post-processing or any subsequent heap query.
+    let saved = placement.and_then(|(gpu, floor)| {
+        let region = node.gpus.facts_mut(gpu)?.video.as_mut()?;
+        Some((gpu, core::mem::replace(&mut region.base, floor)))
+    });
+    let result = execute(node);
+    if let Some((gpu, base)) = saved {
+        if let Some(region) = node.gpus.facts_mut(gpu).and_then(|f| f.video.as_mut()) {
+            region.base = base;
+        }
+    }
+    result
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+#[test]
+fn dock_late_peer_fits_identity_window() {
+    use nv_rs_core::rmapi::memory::*;
+    let mib = 1u64 << 20;
+    let base = 224 * mib;
+    let last = 0x5ef9fffff;
+    let window = 256 * mib;
+    let flags = 0x1c101;
+    assert_eq!(dock_video_floor(base, last, window, 0, true), base);
+    for special in [
+        FLAG_FIXED,
+        FLAG_USE_BEGIN_END,
+        FLAG_VIRTUAL,
+        FLAG_EXTERNALLY_MANAGED,
+    ] {
+        assert_eq!(
+            dock_video_floor(base, last, window, flags | special, true),
+            base
+        );
+    }
+    assert_eq!(
+        dock_video_floor(base, window - 1, window, flags, true),
+        base
+    );
+
+    // Replay both observed allocation sequences, retaining all extents.
+    let mut held = std::vec::Vec::new();
+    for client in 0..2 {
+        let mut queued = false;
+        for (index, size) in [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 38, 2, 194, 2]
+            .into_iter()
+            .enumerate()
+        {
+            let region = VideoRegion {
+                base: dock_video_floor(base, last, window, flags, queued),
+                last,
+            };
+            let mut request = [0; PARAMS];
+            nv_rs_core::le::idx::put_u32(&mut request, 0, 0xc1d00004 + client as u32);
+            let mut params = Params::read(&request);
+            params.flags = flags;
+            params.attr = 0x18000000;
+            params.size = size * mib;
+            params.alignment = 2 * mib;
+            params.write(&mut request);
+            let video = video_sorted_for_arch(&mut request, &region, &held, true).unwrap();
+            let end = video.offset + video.size;
+            assert!(held.iter().all(|e| e.last < video.offset || e.base >= end));
+            if queued {
+                assert!(video.offset >= window);
+            }
+            if index == 4 {
+                assert_eq!(video.offset, (232 + 10 * client) * mib);
+                assert!(end <= window);
+                queued = true;
+            }
+            held.push(Extent {
+                base: video.offset,
+                last: end - 1,
+            });
+            held.sort_by_key(|e| e.base);
+        }
+    }
+}
+
 /// Invalidates the C fast non-stall snapshot before an RMAPI operation or teardown that may
 /// mutate event registrations, action masks, or async waiters, and re-syncs it on every return
 /// path while the caller still holds `nv_rs_rmapi_lock`.
@@ -7137,17 +7284,21 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             }
         }
         #[cfg(not(nv_rs_edu_guest))]
-        let value = (&mut *node).execute_full_with_file_owner(
-            &mut KernelOs,
-            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-            &call,
-            file_owner,
-            top,
-            block(params, params_length),
-            block(nested, nested_length),
-            &mut pending,
-            os_desc.as_mut(),
-        );
+        let placement = dock_video_request(&*node, escape, top, block(params, params_length));
+        #[cfg(not(nv_rs_edu_guest))]
+        let value = with_dock_video_region(&mut *node, placement, |node| {
+            node.execute_full_with_file_owner(
+                &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                &call,
+                file_owner,
+                top,
+                block(params, params_length),
+                block(nested, nested_length),
+                &mut pending,
+                os_desc.as_mut(),
+            )
+        });
         #[cfg(not(nv_rs_edu_guest))]
         let local_interleave_eff = if let Some((eff_level, orig)) = local_interleave_req {
             let p = block(params, params_length);

@@ -66,6 +66,26 @@ unsafe extern "C" {
         text: *const u8,
         len: u32,
     );
+    fn nv_rs_pci_is_usb(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_usb_vram_write(pci: *mut c_void, vram_off: u64, src: *const u8, len: u64) -> i32;
+    pub(crate) fn nv_rs_pci_usb_sram_write(pci: *mut c_void, off: u32, src: *const u8, len: u64) -> i32;
+    fn nv_rs_pci_usb_sram_read(pci: *mut c_void, off: u32, dst: *mut u8, len: u64) -> i32;
+    fn nv_rs_pci_usb_msi_arm(pci: *mut c_void, on: bool) -> i32;
+    fn nv_rs_gsp_radix3_usb_tables(
+        handle: *mut c_void,
+        table_bus: u64,
+        ring_bus: u64,
+        ring_bytes: u64,
+        out: *mut u8,
+        out_len: usize,
+    ) -> isize;
+    fn nv_rs_gsp_radix3_usb_stream(
+        handle: *mut c_void,
+        ring_off: u32,
+        ring_bytes: u32,
+        start_off: u32,
+        start_val: u32,
+    ) -> i32;
     fn nv_rs_ga10x_cfg_read32(pci: *mut c_void, offset: u32, value: *mut u32) -> i32;
     fn nv_rs_ga10x_cfg_write32(pci: *mut c_void, offset: u32, value: u32) -> i32;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
@@ -156,6 +176,34 @@ const RPC_ABI: nv_rs_core::gpu::gsp_rpc::GspAbiVersion =
 const MSGQ_HEAD_BYTES: usize = fw::ELEMENT_HEADER_BYTES + fw::RPC_HEADER_BYTES;
 type MsgqHead = [u8; MSGQ_HEAD_BYTES];
 const QUEUE_BYTES: u64 = 0x4_0000;
+/// Behind the USB dock the GPU reaches no host memory: heavy-secure images run from video memory at this
+/// offset, one slot per image (`which` 0..3). GSP-RM takes video memory over only after they ran.
+const USB_VRAM_STAGE: u64 = 0x0100_0000;
+const USB_VRAM_SLOT: u64 = 0x0040_0000;
+/// Behind the USB dock the GPU's only system memory is the dock's 512 KiB SRAM, at this bus address.
+/// SRAM layout:
+/// - the status queue at 0 (USB_SRAM_MSGQ): the dock sends SRAM reads from 0, so every pull of it moves
+///   only these 72 KiB. Its pages are mapped there through the queue page table; GSP-RM writes its header.
+/// - GSP boot inputs (tinygrad's order) from USB_SRAM_META: WPR meta, signature, bootloader, the radix3
+///   tables, then a ring of 16 KiB slots that the GSP-RM image streams through. Writing them also zeroes the
+///   status queue before GSP-RM starts. Once GSP-RM runs, the pump stages copies in
+///   `[USB_SRAM_BOOT, USB_SRAM_QUEUE)` (usb_dock_io.rs).
+/// - at USB_SRAM_QUEUE the queue page table (GSP_ARGUMENTS_CACHED at 0x200 and the LibOS arguments at 0x300
+///   in its slack) and the command queue; the sysmem flush target after them. LibOS logs go to video memory.
+/// Each queue holds 17 pages, so a message of up to 16 pages (`MAX_ELEMENT_BYTES`) fits.
+pub(crate) const USB_SRAM_BUS: u64 = 0x20_0000;
+const USB_SRAM_SLOT: u64 = 0x4000;
+const USB_SRAM_MSGQ: u64 = 0;
+const USB_SRAM_META: u64 = 0x1_2000;
+const USB_SRAM_SIG: u64 = 0x1_3000;
+pub(crate) const USB_SRAM_BOOT: u64 = 0x1_4000;
+pub(crate) const USB_SRAM_QUEUE: u64 = 0x6_8000;
+const USB_SRAM_FLUSH: u64 = 0x7_C000;
+const USB_QUEUE_BYTES: u64 = 0x1_2000;
+const USB_RMARGS_IN_PT: u64 = 0x200;
+const USB_RMARGS_BYTES: u64 = 0x100;
+const USB_LIBOS_IN_PT: u64 = 0x300;
+const USB_VRAM_LOGS: u64 = 0x0200_0000;
 /// GSP pages per radix3 level-2 table page.
 const RADIX3_L2_PAGES: u64 = 512;
 const VBIOS_BYTES: usize = 0x10_0000;
@@ -744,12 +792,153 @@ pub(crate) struct Ga10xGsp {
     /// for this id sets `scrub_rc`. The scrubber consumes the flag; this struct only records it.
     pub scrub_watch_chid: u32,
     pub scrub_rc: bool,
+    /// Behind the USB dock (`nv_rs_pci_is_usb`): GSP memory in the dock's SRAM, `shm` its host shadow.
+    usb: bool,
+    /// First failed USB queue transfer. A new attach gets fresh shadows.
+    usb_queue_error: i32,
+    /// USB: the radix3 image ring in SRAM (offset, bytes); zero until the boot layout is placed.
+    usb_ring: (u32, u32),
 }
 
 impl Ga10xGsp {
     fn new_into(g: &mut Self, pci: *mut c_void) {
         g.pci = pci;
         g.regs = Regs(pci);
+        g.usb = unsafe { nv_rs_pci_is_usb(pci) };
+    }
+
+    /// The LibOS argument page as the GSP reads it.
+    fn libos_bus(&self) -> u64 {
+        if self.usb {
+            USB_SRAM_BUS + USB_SRAM_QUEUE + USB_LIBOS_IN_PT
+        } else {
+            self.libos.addr()
+        }
+    }
+
+    /// USB: the host shadow of the queues `[0, len)` to SRAM.
+    fn usb_push(&mut self, len: u64) -> Result<(), i32> {
+        if self.shm_cpu.is_null() || len as usize > self.shm_bytes {
+            return Err(EINVAL);
+        }
+        match unsafe { nv_rs_pci_usb_sram_write(self.pci, USB_SRAM_QUEUE as u32, self.shm_cpu, len) } {
+            0 => Ok(()),
+            e => Err(e),
+        }
+    }
+
+    /// USB: the status queue from SRAM (at USB_SRAM_MSGQ, apart from the rest of the block) into the host
+    /// shadow (GSP-RM writes only there).
+    fn usb_pull(&mut self) -> Result<(), i32> {
+        let q = self.queues;
+        let len = q.total_bytes() - q.msgq;
+        if self.shm_cpu.is_null() || q.total_bytes() as usize > self.shm_bytes {
+            return Err(EINVAL);
+        }
+        let dst = unsafe { self.shm_cpu.add(q.msgq as usize) };
+        match unsafe { nv_rs_pci_usb_sram_read(self.pci, USB_SRAM_MSGQ as u32, dst, len) } {
+            0 => Ok(()),
+            e => Err(e),
+        }
+    }
+
+    fn usb_queue_ready(&self) -> Result<(), i32> {
+        match self.usb_queue_error {
+            0 => Ok(()),
+            rc => Err(rc),
+        }
+    }
+
+    // A failed bulk write may have reached SRAM. A later push, including
+    // a status acknowledgement, would publish a stale host write pointer.
+    // A short status pull can also leave the host shadow only partly valid.
+    fn usb_queue_io(&mut self, write_len: Option<u64>) -> Result<(), i32> {
+        self.usb_queue_ready()?;
+        let result = match write_len {
+            Some(len) => self.usb_push(len),
+            None => self.usb_pull(),
+        };
+        if let Err(rc) = result {
+            self.usb_queue_error = rc;
+        }
+        result
+    }
+
+    /// USB: pulls the status queue until `need` pages wait from `rptr`, or `timeout_us` passes (0: one look).
+    fn usb_msgq_wait(&mut self, rptr: u32, need: u32, timeout_us: u64) -> Result<bool, i32> {
+        let end = now_ns() + timeout_us * 1000;
+        loop {
+            self.usb_queue_io(None)?;
+            if self.msgq_used_from(rptr) >= need {
+                return Ok(true);
+            }
+            if timeout_us == 0 || now_ns() > end {
+                return Ok(false);
+            }
+            sleep_us(1000);
+        }
+    }
+
+    /// USB: places the boot inputs in SRAM (module comment at USB_SRAM_BUS) and returns the bus addresses of
+    /// the radix3 table, the bootloader and the signature.
+    #[inline(never)]
+    fn usb_boot_layout(&mut self, boot_len: u64) -> Result<(u64, u64, u64), i32> {
+        let table_off = fw::align_up(USB_SRAM_BOOT + boot_len, GSP_PAGE);
+        let tables = (2 + self.radix3.table_pages()) * GSP_PAGE;
+        let ring = fw::align_up(table_off + tables, USB_SRAM_SLOT);
+        if ring + 2 * USB_SRAM_SLOT > USB_SRAM_QUEUE || self.sig_len > GSP_PAGE {
+            self.error(b"usb dock: GSP boot inputs do not fit the SRAM (bootloader, tables, signature)\0",
+                       boot_len, tables, self.sig_len, 0);
+            return Err(ENOSPC);
+        }
+        self.usb_ring = (ring as u32, (USB_SRAM_QUEUE - ring) as u32);
+        Ok((USB_SRAM_BUS + table_off, USB_SRAM_BUS + USB_SRAM_BOOT, USB_SRAM_BUS + USB_SRAM_SIG))
+    }
+
+    /// USB: writes the WPR meta `meta`, the signature, the bootloader and the radix3 tables to SRAM `[0, ring)`;
+    /// the status queue below them is zeroed.
+    #[inline(never)]
+    fn usb_boot_sram(&mut self, meta: &[u8], boot_len: u64) -> Result<(), i32> {
+        let ring = self.usb_ring.0 as usize;
+        let table_off = fw::align_up(USB_SRAM_BOOT + boot_len, GSP_PAGE) as usize;
+        let p = alloc_zeroed(ring);
+        if p.is_null() {
+            return Err(ENOMEM);
+        }
+        let buf = unsafe { core::slice::from_raw_parts_mut(p, ring) };
+        Self::shm_copy_fast(unsafe { p.add(USB_SRAM_META as usize) }, meta.as_ptr(), meta.len());
+        let sig = USB_SRAM_SIG as usize;
+        let boot = USB_SRAM_BOOT as usize;
+        let mut rc = self.sig.read(&mut self.dma, 0, &mut buf[sig..sig + self.sig_len as usize]);
+        if rc.is_ok() {
+            rc = self.boot.read(&mut self.dma, 0, &mut buf[boot..boot + boot_len as usize]);
+        }
+        if rc.is_ok() {
+            let n = unsafe {
+                nv_rs_gsp_radix3_usb_tables(
+                    self.radix3.handle,
+                    USB_SRAM_BUS + table_off as u64,
+                    USB_SRAM_BUS + u64::from(self.usb_ring.0),
+                    u64::from(self.usb_ring.1),
+                    p.add(table_off),
+                    ring - table_off,
+                )
+            };
+            if n < 0 {
+                rc = Err(n as i32);
+            }
+        }
+        if rc.is_ok() {
+            rc = match unsafe { nv_rs_pci_usb_sram_write(self.pci, 0, p, ring as u64) } {
+                0 => Ok(()),
+                e => Err(e),
+            };
+        }
+        free(p);
+        rc?;
+        self.note(b"usb dock: boot inputs in SRAM (tables at, ring at, ring bytes, bootloader bytes)\0",
+                  table_off as u64, u64::from(self.usb_ring.0), u64::from(self.usb_ring.1), boot_len);
+        Ok(())
     }
 
     fn note(&self, what: &'static [u8], a: u64, b: u64, c: u64, d: u64) {
@@ -1134,12 +1323,18 @@ impl Ga10xGsp {
         mbox1: Option<u32>,
     ) -> Result<(u32, u32), i32> {
         let u = self.hs(which).ucode;
-        let addr = self.hs(which).buf.addr();
+        let usb = unsafe { nv_rs_pci_is_usb(self.pci) };
+        // ctxDma 0 target: local video memory (0) for an image staged there, else coherent system memory (1)
+        let (addr, target) = if usb {
+            (self.usb_stage_hs(which, u.image_len)?, 0)
+        } else {
+            (self.hs(which).buf.addr(), 1)
+        };
         let name = usize::from(which.min(3));
         self.flcn_reset(b)?;
         self.fmask(b, 0x624, 0x80, 0x80);
         self.fwr(b, 0x10c, 0);
-        self.fmask(b, 0x600, 0x10007, (1 << 2) | 1);
+        self.fmask(b, 0x600, 0x10007, (1 << 2) | target);
         self.flcn_dma_wr(
             b,
             addr,
@@ -1167,7 +1362,17 @@ impl Ga10xGsp {
             self.fwr(b, 0x044, m1);
         }
         self.fwr(b, 0x104, u.boot_addr);
-        self.fwr(b, 0x100, 2);
+        if usb && which == 0 && self.usb_ring.1 != 0 {
+            // booter-load reads the GSP-RM image through the SRAM ring: the streamer starts the falcon
+            let (off, bytes) = self.usb_ring;
+            let rc = unsafe { nv_rs_gsp_radix3_usb_stream(self.radix3.handle, off, bytes, b + 0x100, 2) };
+            if rc != 0 {
+                self.error(b"usb dock: GSP-RM image stream (error)\0", rc as u64, 0, 0, 0);
+                return Err(rc);
+            }
+        } else {
+            self.fwr(b, 0x100, 2);
+        }
         let halted = poll_sleep(2_000_000, || self.frd(b, 0x100) & 0x10 != 0);
         let (m0, m1) = (self.frd(b, 0x040), self.frd(b, 0x044));
         self.note(
@@ -1182,6 +1387,36 @@ impl Ga10xGsp {
         }
         Ok((m0, m1))
     }
+    /// Behind the USB dock: copies heavy-secure image `which` (`len` bytes, padded to the 256-byte DMA block)
+    /// to its video-memory slot and returns that offset.
+    #[inline(never)]
+    fn usb_stage_hs(&mut self, which: u8, len: u32) -> Result<u64, i32> {
+        let n = fw::align_up(u64::from(len), 256) as usize;
+        let tmp = alloc_zeroed(n);
+        if tmp.is_null() {
+            return Err(ENOMEM);
+        }
+        let buf = self.hs(which).buf;
+        let at = USB_VRAM_STAGE + u64::from(which) * USB_VRAM_SLOT;
+        let dst = unsafe { core::slice::from_raw_parts_mut(tmp, len as usize) };
+        let rc = buf.read(&mut self.dma, 0, dst).and_then(|_| {
+            match unsafe { nv_rs_pci_usb_vram_write(self.pci, at, tmp, n as u64) } {
+                0 => Ok(()),
+                e => Err(e),
+            }
+        });
+        free(tmp);
+        rc?;
+        self.note(
+            b"usb dock: image staged in video memory (which, bytes, offset)\0",
+            u64::from(which),
+            n as u64,
+            at,
+            0,
+        );
+        Ok(at)
+    }
+
     #[inline(never)]
     fn run(
         &mut self,
@@ -1811,6 +2046,14 @@ impl Ga10xGsp {
             }
             self.logs[i].alloc_into(&mut self.dma, fw::LIBOS_LOG_BYTES)?;
             let log_dma = self.logs[i].addr();
+            if self.usb {
+                // contiguous in video memory (LIBOS_MEMORY_REGION_LOC_FB); the host copy stays unused
+                let at = USB_VRAM_LOGS + i as u64 * fw::LIBOS_LOG_BYTES;
+                fw::write_libos_arg(args, i, fw::libos_id8(name), at, fw::LIBOS_LOG_BYTES)
+                    .map_err(fw_errno)?;
+                args[i * fw::LIBOS_ARG_BYTES + 0x19] = 2;
+                continue;
+            }
             fw::write_libos_arg(args, i, fw::libos_id8(name), log_dma, fw::LIBOS_LOG_BYTES)
                 .map_err(fw_errno)?;
             let ptes = unsafe {
@@ -1829,7 +2072,7 @@ impl Ga10xGsp {
                 + gsp_gmc::queue::command_queue_bytes()
                 + gsp_gmc::queue::status_queue_bytes()
         } else {
-            self.queues = fw::Queues::new(QUEUE_BYTES);
+            self.queues = fw::Queues::new(if self.usb { USB_QUEUE_BYTES } else { QUEUE_BYTES });
             self.queues.total_bytes()
         };
         self.shm.alloc_into(&mut self.dma, shm_bytes)?;
@@ -1849,7 +2092,11 @@ impl Ga10xGsp {
                 names.len()
             },
             fw::libos_id8(b"RMARGS"),
-            self.rmargs.addr(),
+            if self.usb {
+                USB_SRAM_BUS + USB_SRAM_QUEUE + USB_RMARGS_IN_PT
+            } else {
+                self.rmargs.addr()
+            },
             GSP_PAGE,
         )
         .map_err(fw_errno)?;
@@ -1859,15 +2106,44 @@ impl Ga10xGsp {
         }
         // the PTE array and the command queue header (the first 2 pages of the shared memory)
         let q = self.queues;
+        let shm_dma = if self.usb {
+            if self.shm_cpu.is_null() || (q.ptes * 8) > USB_RMARGS_IN_PT {
+                return Err(EINVAL);
+            }
+            // the whole shadow starts zeroed: the status queue's header is GSP-RM's to write
+            let zero = &mut elem[..GSP_PAGE as usize];
+            fw::zero(zero);
+            for off in (0..q.total_bytes()).step_by(GSP_PAGE as usize) {
+                self.shm.write(&mut self.dma, off, zero)?;
+            }
+            USB_SRAM_BUS + USB_SRAM_QUEUE
+        } else {
+            self.shm.addr()
+        };
         let head = &mut elem[..(q.cmdq + GSP_PAGE) as usize];
         fw::zero(head);
-        let shm_dma = self.shm.addr();
         q.write_headers(head, shm_dma).map_err(fw_errno)?;
+        if self.usb {
+            // the status queue's pages at USB_SRAM_MSGQ (module comment at USB_SRAM_BUS)
+            for i in q.msgq / GSP_PAGE..q.total_bytes() / GSP_PAGE {
+                let bus = USB_SRAM_BUS + USB_SRAM_MSGQ + i * GSP_PAGE - q.msgq;
+                fw::wr64(head, (i * 8) as usize, bus).map_err(fw_errno)?;
+            }
+        }
         self.shm.write(&mut self.dma, 0, head)?;
         let rm = &mut elem[..GSP_PAGE as usize];
         fw::zero(rm);
         q.write_rm_args(rm, shm_dma).map_err(fw_errno)?;
         self.rmargs.write(&mut self.dma, 0, rm)?;
+        if self.usb {
+            // RMARGS and the LibOS arguments in the page table's slack, then the page table and the command
+            // queue to SRAM (the boot inputs' SRAM write zeroes the status queue)
+            self.shm.write(&mut self.dma, USB_RMARGS_IN_PT, &rm[..USB_RMARGS_BYTES as usize])?;
+            let la = &mut elem[..(GSP_PAGE - USB_LIBOS_IN_PT) as usize];
+            self.libos.read(&mut self.dma, 0, la)?;
+            self.shm.write(&mut self.dma, USB_LIBOS_IN_PT, la)?;
+            self.usb_queue_io(Some(q.msgq))?;
+        }
         self.note(
             b"LibOS args, queues (dma, PTEs, entries)\0",
             self.libos.addr(),
@@ -2047,6 +2323,9 @@ impl Ga10xGsp {
 
     #[inline(never)]
     fn push(&mut self, function: u32, payload: &[u8], rpc_seq: u32) -> Result<(), i32> {
+        if self.usb {
+            self.usb_queue_ready()?;
+        }
         // This path boots 580 firmware, which only accepts the legacy element header.
         let abi = RPC_ABI;
         if payload.len() > fw::max_rpc_payload(abi) {
@@ -2074,9 +2353,24 @@ impl Ga10xGsp {
                     break free;
                 }
                 if now_ns() > end {
+                    self.error(
+                        b"cmdq full (wptr, cmdq r|w, msgq r|w)\0",
+                        u64::from(wptr),
+                        (u64::from(rptr) << 32) | u64::from(self.shm_rd32(q.cmdq_write_ptr())),
+                        (u64::from(self.shm_rd32(q.msgq_read_ptr())) << 32)
+                            | u64::from(self.shm_rd32(q.msgq_write_ptr())),
+                        0,
+                    );
+                    self.dump(b"cmdq full regs\0");
                     return Err(ETIMEDOUT);
                 }
-                sleep_us(10);
+                // USB: GSP-RM moves the read pointer in SRAM; the host shadow sees it only after a pull
+                if self.usb {
+                    self.usb_queue_io(None)?;
+                    sleep_us(1000);
+                } else {
+                    sleep_us(10);
+                }
             };
             let step = free.min(cnt - wptr);
             let size = left.min(step as usize * GSP_PAGE as usize);
@@ -2089,8 +2383,17 @@ impl Ga10xGsp {
             off += size;
             left -= size;
         }
+        // USB: the element reaches SRAM before the write pointer that publishes it. One push of both
+        // writes the header page first, and a running GSP-RM then read elements still in flight: it
+        // halted after a few hundred to a few thousand RPCs.
+        if self.usb {
+            self.usb_queue_io(Some(q.msgq))?; // the page table and the command queue, old write pointer
+        }
         self.shm_wr32(q.cmdq_write_ptr(), wptr)?;
         self.cmdq_seq = self.cmdq_seq.wrapping_add(1);
+        if self.usb {
+            self.usb_queue_io(Some(q.cmdq + GSP_PAGE))?; // the page table and the queue header
+        }
         self.wr(GSP + 0xc00, 0); // NV_PGSP_QUEUE_HEAD(0): the doorbell
         Ok(())
     }
@@ -2117,6 +2420,9 @@ impl Ga10xGsp {
         // once per receive; continue to acquire-read producer availability.
         let q = self.queues;
         let rptr = self.shm_rd32(q.msgq_read_ptr()) % q.count;
+        if self.usb && !self.usb_msgq_wait(rptr, 1, timeout_us)? {
+            return Ok(None);
+        }
         if timeout_us == 0 {
             if self.msgq_used_from(rptr) < 1 {
                 return Ok(None);
@@ -2149,6 +2455,9 @@ impl Ga10xGsp {
             Ok(p) if (p as usize) * GSP_PAGE as usize >= hdr + rpc.length as usize => p,
             _ => (hdr + rpc.length as usize).div_ceil(GSP_PAGE as usize) as u32,
         };
+        if self.usb && self.msgq_used_from(rptr) < pages {
+            self.usb_msgq_wait(rptr, pages, if timeout_us == 0 { 0 } else { 1_000_000 })?;
+        }
         if timeout_us == 0 {
             let max_pages = (fw::MAX_ELEMENT_BYTES / GSP_PAGE as usize) as u32;
             if self.msgq_used_from(rptr) < pages {
@@ -2169,6 +2478,9 @@ impl Ga10xGsp {
             self.shm_read(q.msgq_entry(0), &mut elem[first..len])?;
         }
         self.shm_wr32(q.msgq_read_ptr(), (rptr + pages) % q.count)?;
+        if self.usb {
+            self.usb_queue_io(Some(q.cmdq + GSP_PAGE))?; // the read pointer is in the command queue's header page
+        }
         Ok(Some(rpc))
     }
 
@@ -2204,6 +2516,9 @@ impl Ga10xGsp {
             u64::from(rptr),
         );
         self.shm_wr32(q.msgq_read_ptr(), (rptr + elem_pages) % q.count)?;
+        if self.usb {
+            self.usb_queue_io(Some(q.cmdq + GSP_PAGE))?;
+        }
         Ok(None)
     }
 
@@ -2523,6 +2838,20 @@ impl Ga10xGsp {
             function::EVENT_GSP_POST_NOCAT_RECORD | function::EVENT_UCODE_LIBOS_PRINT => {
                 self.note(b"boot msg (function, length, w0, w1)\0", u64::from(m.function), n as u64,
                     u64::from(fw::rd32(p, 0).unwrap_or(0)), u64::from(fw::rd32(p, 4).unwrap_or(0)));
+                // The record after the two header words (a LIBOS log record for 0x100c), 8 words
+                // per line as pairs: GSP-RM stopped answering right after one of these.
+                let word = |i: usize| u64::from(fw::rd32(p, i * 4).unwrap_or(0));
+                let mut i = 2;
+                while i * 4 < n && i < 18 {
+                    self.note(
+                        b"boot msg record (words i..i+8 as pairs)\0",
+                        (word(i) << 32) | word(i + 1),
+                        (word(i + 2) << 32) | word(i + 3),
+                        (word(i + 4) << 32) | word(i + 5),
+                        (word(i + 6) << 32) | word(i + 7),
+                    );
+                    i += 8;
+                }
             }
             function::EVENT_PERF_BRIDGELESS_INFO_UPDATE
             | function::GSP_SET_SYSTEM_INFO
@@ -2879,6 +3208,14 @@ impl Ga10xGsp {
             .map_err(|(e, _)| e)
     }
 
+    fn push_staged(&mut self, function: u32, tx: &[u8], seq: u32) -> Result<(), (i32, bool)> {
+        let before = self.cmdq_seq;
+        // Only the USB header transfer can fail after advancing the
+        // element sequence. Its visibility is unknown, even across wrap.
+        self.push(function, tx, seq)
+            .map_err(|e| (e, self.usb && self.cmdq_seq != before))
+    }
+
     /// One RPC with the request in `buf[..tx_len]`, carrying `Err((errno, published))` so callers
     /// distinguish pre-publication rejections (e.g. transport already stopped) from post-publication
     /// receive/reply failures (including `ENODEV` if a malformed reply stops the transport).
@@ -2897,12 +3234,16 @@ impl Ga10xGsp {
             return self.rpc_gmc(function, buf, tx_len);
         }
         if tx_len > fw::max_rpc_payload(RPC_ABI) {
+            // USB: the queues hold one 16-page record, and GSP-RM 580 halted on the second record of
+            // 0x2080a079 (84 KiB) when it had to wait for room: refused unsent
+            if self.usb {
+                return Err((E2BIG, false));
+            }
             return self.rpc_large(function, buf, tx_len);
         }
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
-        self.push(function, &buf[..tx_len], seq)
-            .map_err(|e| (e, false))?;
+        self.push_staged(function, &buf[..tx_len], seq)?;
         self.wait(function, seq, buf, RPC_TIMEOUT_MS)
             .map_err(|e| (e, true))
     }
@@ -3155,8 +3496,8 @@ impl Ga10xGsp {
     #[inline(never)]
     fn core_resume(&mut self, timeout_us: u64) -> Result<(), i32> {
         self.reset_riscv()?;
-        self.fwr(GSP, 0x040, self.libos.addr() as u32);
-        self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
+        self.fwr(GSP, 0x040, self.libos_bus() as u32);
+        self.fwr(GSP, 0x044, (self.libos_bus() >> 32) as u32);
         if self.frd(SEC2, 0x100) & 0x40 != 0 {
             self.fwr(SEC2, 0x130, 2);
         } else {
@@ -3642,7 +3983,11 @@ impl Ga10xGsp {
     #[inline(never)]
     fn setup_sysmem_flush(&mut self) -> Result<(), i32> {
         self.sysmem_flush.alloc_into(&mut self.dma, GSP_PAGE)?;
-        let addr = self.sysmem_flush.addr();
+        let addr = if self.usb {
+            USB_SRAM_BUS + USB_SRAM_FLUSH
+        } else {
+            self.sysmem_flush.addr()
+        };
         let turing = self.turing();
         if turing {
             if addr >> 40 != 0 {
@@ -3887,7 +4232,11 @@ impl Ga10xGsp {
             self.layout.elf_addr,
             self.layout.frts_addr,
         );
-        let (radix3, boot, sig) = (self.radix3.addr(), self.boot.addr(), self.sig.addr());
+        let (radix3, boot, sig) = if self.usb && !self.is_fmc_boot() {
+            self.usb_boot_layout(boot_len)?
+        } else {
+            (self.radix3.addr(), self.boot.addr(), self.sig.addr())
+        };
         let (image_len, sig_len) = (self.image_len, self.sig_len);
         let (code, data, manifest) = (
             u64::from(self.boot_code),
@@ -3955,9 +4304,16 @@ impl Ga10xGsp {
         self.wpr.write_le_bytes(bytes).ok_or(EINVAL)?;
         self.wpr_meta.alloc_into(&mut self.dma, GSP_PAGE)?;
         self.wpr_meta.write(&mut self.dma, 0, bytes)?;
+        if self.usb_ring.1 != 0 {
+            self.usb_boot_sram(bytes, boot_len)?;
+        }
 
         let t0 = now_ns();
-        let meta_dma = self.wpr_meta.addr();
+        let meta_dma = if self.usb_ring.1 != 0 {
+            USB_SRAM_BUS + USB_SRAM_META
+        } else {
+            self.wpr_meta.addr()
+        };
         // Read-only SM Speed-Select probe (detects workstation SKUs and pre-boot external unlockers)
         // plus opt-in multi-gen (Turing/Ampere/Ada) pre-GSP FP32-accumulate Tensor unlock (#173).
         {
@@ -4089,8 +4445,8 @@ impl Ga10xGsp {
                 self.error(b"GSP reset into RISC-V\0", e as u64, 0, 0, 0);
                 e
             })?;
-            self.fwr(GSP, 0x040, self.libos.addr() as u32);
-            self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
+            self.fwr(GSP, 0x040, self.libos_bus() as u32);
+            self.fwr(GSP, 0x044, (self.libos_bus() >> 32) as u32);
             let (m0, m1) = self.run(0, SEC2, meta_dma as u32, Some((meta_dma >> 32) as u32))?;
             if m0 != 0 {
                 self.error(
@@ -4114,6 +4470,13 @@ impl Ga10xGsp {
             if !self.riscv_active() && !suspended {
                 self.dump(b"RISC-V not active after booter-load\0");
                 return Err(EIO);
+            }
+            if self.usb {
+                // tinygrad init_hw: the status queue comes back through the dock on the GPU's software interrupt
+                let rc = unsafe { nv_rs_pci_usb_msi_arm(self.pci, true) };
+                if rc != 0 {
+                    return Err(rc);
+                }
             }
         }
         self.running = true;

@@ -15,6 +15,7 @@
 #include "pci_adapter.h"
 #include "pci_driver.h"
 #include "platform_driver.h"
+#include "usb_dock_adapter.h"
 #include "sriov_reveal.h"
 #include "gpu_owner.h"
 #include "rmapi_node.h"
@@ -327,7 +328,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * diagnostic open before tearing down RMAPI/GA10x state so a diagnostic
      * open in BOOTING cannot publish ACTIVE via LeaveActive after ga10x::end. */
     nv_rs_gpu_owner_unregister_open(owner);
-    nv_rs_rmapi_node_gpu_remove(pdev);
+    nv_rs_rmapi_node_gpu_remove(pdev, owner);
     pci_set_drvdata(pdev, NULL);
 #ifdef CONFIG_PM
     {
@@ -1256,6 +1257,10 @@ int nv_rs_pci_driver_register(void)
         return error;
     }
     error = nv_rs_platform_driver_register();
+    if (!error) {
+        error = nv_rs_usb_dock_register();
+        if (error) nv_rs_platform_driver_unregister();
+    }
     if (error) {
         nv_rs_rmapi_stop_backing_reclaim();
         pci_unregister_driver(&nv_rs_driver);
@@ -1270,6 +1275,7 @@ int nv_rs_pci_driver_register(void)
 void nv_rs_pci_driver_unregister(void)
 {
     nv_rs_rmapi_stop_backing_reclaim();
+    nv_rs_usb_dock_unregister();
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
     nv_rs_acpi_power_exit();

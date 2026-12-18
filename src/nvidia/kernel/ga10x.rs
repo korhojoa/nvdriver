@@ -326,6 +326,8 @@ pub(crate) struct Ga10xGpu {
     /// GSP-RM 615 accepted the RUSD buffer (`NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA`, `gsp_route::rusd_link`):
     /// unlinked again before GSP-RM unloads.
     pub rusd_linked: bool,
+    /// Copy-engine channel that zeroes video memory behind the USB dock (`usb_dock_scrub`).
+    pub dock_scrub: crate::usb_dock_scrub::DockScrub,
     /// Client subdevices holding overflow NVENC resource locks (`0x2080_8163`) beyond GSP-RM's consumer cap.
     nvenc_overflow: [NvencOverflowSlot; 64],
     /// Boot-time `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` already applied to this GSP-RM session.
@@ -2333,6 +2335,7 @@ impl Ga10xGpu {
                 self.internal_control(nv_rs_core::rmapi::rusd::cmd_init_user_shared_data(), &mut p);
             self.rusd_linked = false;
         }
+        crate::usb_dock_scrub::stop(self);
         crate::ga10x_events::stop(self, true);
         let down = crate::ga10x_scrub::teardown(self);
         self.apply_scrub_release(down);
@@ -2888,7 +2891,10 @@ fn publish_heap_locked(gpu_id: u32) {
         let (base, last, uuid) = (g.mem.client_base, g.mem.client_last, g.mem.info.uuid);
         let mobile = g.mem.info.is_mobile;
         unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile) };
-        start_client_heap_scrub(gpu_id, g, base, last);
+        // The dock uses its own copy channel and synchronous scrub path.
+        if !g.mem.usb_dock() {
+            start_client_heap_scrub(gpu_id, g, base, last);
+        }
     }
 }
 

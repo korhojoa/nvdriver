@@ -30,6 +30,7 @@ clean:
 	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open clean
 	$(MAKE) -C $(ROOT)/src/nvidia clean
 help:
+	@echo "make test-usb-dock-adapter: run USB adapter fault injection with sanitizers"
 	@echo "make modules: build the nvidia_rs kernel module"
 	@echo "make uvm-bridge: build nvidia_rs and the nvidia_rs_uvm_bridge module"
 	@echo "make modeset-bridge: build nvidia_rs and the nvidia_rs_modeset_bridge module"
@@ -49,6 +50,15 @@ RMAPI_CAPTURES ?= $(RMAPI_CAPTURE_DIR)/cuda-compute-exact-allocation-ioctl-paylo
 # Run from repository root so rustup selects the pinned toolchain.
 test:
 	cd $(ROOT) && $(CARGO) test --workspace
+SANITIZERS ?= undefined,address
+.PHONY: test-usb-dock-adapter
+test-usb-dock-adapter:
+	@set -eu; cd $(ROOT); tmp=$$(mktemp -d); \
+	trap 'rm -f "$$tmp/dock.a" "$$tmp/check"; rmdir "$$tmp"' EXIT; \
+	$(RUSTC) --edition=2024 --crate-type=staticlib -C panic=abort -O src/nvidia/tests/usb_dock.rs -o "$$tmp/dock.a"; \
+	$(or $(HOSTCC),cc) -pthread -std=gnu11 -O1 -g -Ikernel-open/nvidia -fsanitize="$(SANITIZERS)" \
+		-fno-sanitize-recover=all -o "$$tmp/check" -DNV_RS_COPY_HOST_FIXTURE tests/usb-dock-mock/adapter.c kernel-open/nvidia/memory_copy.c "$$tmp/dock.a" -ldl -lm; \
+	timeout 5 "$$tmp/check"
 .PHONY: native-hello test-native-hello
 native-hello: $(ROOT)/target/hardware-hello/native-hello $(ROOT)/target/hardware-hello/native_hello.sm70.cubin
 $(ROOT)/target/hardware-hello/native-hello: $(ROOT)/tests/hardware/native_hello.rs

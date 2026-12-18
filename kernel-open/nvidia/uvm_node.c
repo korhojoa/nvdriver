@@ -4,6 +4,7 @@
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
+#include <linux/fdtable.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
@@ -655,6 +656,49 @@ extern int nv_rs_uvm_file_external_object(void *file, u64 va, u64 len, u32 *clie
 extern int nv_rs_rmapi_export_dmabuf_object(int rm_fd, u32 h_client, u32 h_memory, u64 offset,
                                             u64 size, bool allow_mmap, u32 *status_out,
                                             struct nv_rs_dmabuf_pending *pending);
+
+struct nv_rs_dock_lookup {
+    u32 client, memory;
+    u64 va, bytes, offset;
+    bool found;
+};
+
+/* iterate_fd holds the files lock. The existing external-object lookup
+ * only searches the VA tables. Take the UVM mutex before walking fds. */
+static int nv_rs_uvm_dock_file(const void *data, struct file *file, unsigned int fd)
+{
+    struct nv_rs_dock_lookup *lookup = (struct nv_rs_dock_lookup *)data;
+    struct nv_rs_uvm_handle *handle;
+    u32 client, memory;
+    u64 offset;
+
+    if (file->f_op != &nv_rs_uvm_fops || !file->private_data)
+        return 0;
+    handle = file->private_data;
+    if (nv_rs_uvm_file_external_object(handle->state, lookup->va, lookup->bytes,
+                                       &client, &memory, &offset))
+        return 0;
+    if (client != lookup->client || memory != lookup->memory ||
+        (lookup->found && offset != lookup->offset))
+        return -EINVAL;
+    lookup->found = true;
+    lookup->offset = offset;
+    return 0;
+}
+
+int nv_rs_uvm_dock_offset(u32 client, u32 memory, u64 va, u64 bytes, u64 *offset)
+{
+    struct nv_rs_dock_lookup lookup = { .client = client, .memory = memory, .va = va, .bytes = bytes };
+    int rc;
+
+    mutex_lock(&nv_rs_uvm_lock);
+    rc = iterate_fd(current->files, 0, nv_rs_uvm_dock_file, &lookup);
+    mutex_unlock(&nv_rs_uvm_lock);
+    if (rc || !lookup.found)
+        return rc ? rc : -ENOENT;
+    *offset = lookup.offset;
+    return 0;
+}
 
 static long nv_rs_uvm_export_dmabuf(struct nv_rs_uvm_handle *handle, unsigned long arg)
 {

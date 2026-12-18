@@ -282,7 +282,11 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
      * dropping it and resetting the accounting on the next load. A healthy
      * context keeps the counter until it closes and releases the token. */
 #ifndef NV_RS_DMA_HOST_FIXTURE
-    if (try_module_get(THIS_MODULE))
+    /* A GPU behind the USB dock reaches no host memory, so its retained set
+     * cannot be read by firmware: it stays allocated but does not pin. */
+    if (nv_rs_pci_is_usb(pci))
+        dev_info(ctx->device, "nvidia_rs: retained set of a USB-dock GPU does not pin the module\n");
+    else if (try_module_get(THIS_MODULE))
         ctx->module_pinned = true;
     else
         dev_warn_ratelimited(ctx->device,

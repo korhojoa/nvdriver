@@ -29,6 +29,10 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 			   size_t fw_len, u64 *out_lvl0_dma, void **out_handle);
 void nv_rs_gsp_radix3_free(void *handle);
 void nv_rs_gsp_radix3_abandon_pci(void *handle);
+long nv_rs_gsp_radix3_usb_tables(void *handle, u64 table_bus, u64 ring_bus,
+				 u64 ring_bytes, u8 *out, size_t out_len);
+int nv_rs_gsp_radix3_usb_stream(void *handle, u32 ring_off, u32 ring_bytes,
+				u32 start_off, u32 start_val);
 
 int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 			  u32 statq_bytes, u64 *out_pt_dma, u8 **out_vmap,

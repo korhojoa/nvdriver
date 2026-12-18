@@ -82,6 +82,11 @@
 #include <drm/drm_fbdev_generic.h>
 #endif
 
+/* The fbdev TTM probe lives in drm_ttm_helper; a kernel built without it (Raspberry Pi) has the header but not the symbol. */
+#if defined(DRM_FBDEV_TTM_DRIVER_OPS) && IS_ENABLED(CONFIG_DRM_TTM_HELPER)
+#define NV_RS_DRM_FBDEV_TTM 1
+#endif
+
 #include "nv_rs_kms_abi.h"
 
 #ifdef NV_RS_HAVE_MODULE_IMPORT_NS_STR
@@ -3857,7 +3862,7 @@ static struct drm_driver nv_rs_drm_driver = {
 	.major                     = 1,
 	.minor                     = 0,
 	.patchlevel                = 0,
-#if defined(DRM_FBDEV_TTM_DRIVER_OPS)
+#if defined(NV_RS_DRM_FBDEV_TTM)
 	DRM_FBDEV_TTM_DRIVER_OPS,
 #endif
 };
@@ -3881,7 +3886,9 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
 {
 	if (!modeset || !fbdev)
 		return;
-#if defined(NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H) || defined(NV_RS_HAVE_DRM_CLIENT_SETUP_H)
+#if defined(DRM_FBDEV_TTM_DRIVER_OPS) && !defined(NV_RS_DRM_FBDEV_TTM)
+	pr_info("nvidia_rs_drm: skipping fbdev (kernel built without CONFIG_DRM_TTM_HELPER)\n");
+#elif defined(NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H) || defined(NV_RS_HAVE_DRM_CLIENT_SETUP_H)
 	drm_client_setup(dev, NULL);
 #elif defined(NV_RS_HAVE_DRM_FBDEV_TTM_H)
 	drm_fbdev_ttm_setup(dev, 32);

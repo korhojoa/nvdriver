@@ -7,6 +7,12 @@
 #include <limits.h>
 #include <errno.h>
 #include <assert.h>
+typedef uint8_t u8;
+#define min_t(t,a,b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+#define kmalloc(n,flags) kzalloc(n,flags)
+#define pr_info(...) ((void)0)
+#define pr_warn(...) ((void)0)
+#define pr_warn_ratelimited(...) ((void)0)
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;

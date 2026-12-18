@@ -61,7 +61,7 @@ fn code(result: Result<(), NvStatus>) -> u32 {
     result.err().unwrap_or(NvStatus::OK).0
 }
 unsafe extern "C" {
-    fn nv_rs_copy_owned(destination: *mut c_void, source: *const c_void, bytes: usize);
+    pub(crate) fn nv_rs_copy_owned(destination: *mut c_void, source: *const c_void, bytes: usize);
 }
 /// Use the same-module C untyped-copy bridge to preserve pointer bytes and
 /// potentially uninitialized padding. Caller forgets the source afterwards.

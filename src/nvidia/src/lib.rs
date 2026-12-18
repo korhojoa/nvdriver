@@ -17,6 +17,8 @@
 #![allow(clippy::manual_memcpy)]
 
 mod discard;
+mod heapsort;
+pub use heapsort::heapsort_by_key;
 pub mod le;
 mod note;
 

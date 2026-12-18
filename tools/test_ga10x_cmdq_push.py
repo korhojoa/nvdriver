@@ -2,14 +2,13 @@
 """Exercise the kernel command queue push with a simulated ring and clock."""
 
 import argparse
-from pathlib import Path
 import subprocess
 import tempfile
+from pathlib import Path
 
 from test_ga10x_firmware_request import extract_item
 
-
-FIXTURE = r'''
+FIXTURE = r"""
 #![allow(dead_code)]
 use std::cell::{Cell, RefCell};
 
@@ -65,6 +64,12 @@ fn now_ns() -> u64 {
 fn sleep_us(_: u32) {}
 
 struct G {
+    usb: bool,
+    usb_queue_error: i32,
+    fail_pull: bool,
+    pulls: usize,
+    pushes: Vec<(u64, u32, u32)>,
+    fail_push: usize,
     elem: *mut u8,
     cmdq_seq: u32,
     queues: fw::Queues,
@@ -78,6 +83,8 @@ impl G {
     fn new() -> Self {
         let queues = fw::Queues::new(5 * GSP_PAGE);
         Self {
+            usb_queue_error: 0, fail_pull: false,
+            usb: false, pulls: 0, pushes: Vec::new(), fail_push: 0,
             elem: Vec::leak(vec![0; fw::MAX_ELEMENT_BYTES]).as_mut_ptr(),
             cmdq_seq: 7,
             shm: RefCell::new(vec![0; queues.total_bytes() as usize]),
@@ -119,7 +126,83 @@ impl G {
         assert_eq!(self.doorbells.get(), rings);
     }
 
+    fn error(&self, _: &[u8], _: u64, _: u64, _: u64, _: u64) {}
+    fn dump(&self, _: &[u8]) {}
+
+    fn usb_pull(&mut self) -> Result<(), i32> {
+        self.pulls += 1;
+        if self.fail_pull { return Err(-19); }
+        self.shm_wr32(self.queues.cmdq_read_ptr(), 0)
+    }
+
+    fn usb_push(&mut self, len: u64) -> Result<(), i32> {
+        assert_eq!(self.doorbells.get(), 0);
+        let q = self.queues;
+        self.pushes.push((len, self.shm_rd32(q.cmdq_write_ptr()),
+                          self.shm_rd32(q.cmdq_entry(0) + 36)));
+        if self.fail_push == self.pushes.len() { return Err(EIO); }
+        Ok(())
+    }
+
     @PUSH@
+}
+
+#[test]
+fn usb_refreshes_a_full_queue_then_publishes_data_before_the_header() {
+    let mut g = G::new();
+    g.usb = true;
+    let q = g.queues;
+    g.shm_wr32(q.cmdq_read_ptr(), 1).unwrap();
+    g.push(1, &[], 0).unwrap();
+    assert_eq!(g.pulls, 1);
+    assert_eq!(g.pushes, [(q.msgq, 0, 7), (q.cmdq + GSP_PAGE, 1, 7)]);
+    g.assert_publication(1, 1);
+    assert_eq!(g.cmdq_seq, 8);
+}
+
+#[test]
+fn usb_failed_transfer_never_rings_the_doorbell() {
+    for fail in [1,2] {
+        let mut g = G::new();
+        g.usb = true;
+        g.fail_push = fail;
+        g.cmdq_seq = u32::MAX;
+        assert_eq!(g.push_staged(1, &[], 0), Err((EIO, fail == 2)));
+        let head = (fail - 1) as u32;
+        g.assert_publication(head, 0);
+        assert_eq!(g.cmdq_seq, u32::MAX.wrapping_add(head));
+        assert_eq!(g.push_staged(2, &[], 1), Err((EIO, false)));
+        assert_eq!(g.usb_queue_io(Some(g.queues.cmdq + GSP_PAGE)), Err(EIO));
+        assert_eq!(g.usb_msgq_wait(0, 1, 0), Err(EIO));
+        assert_eq!(g.pulls, 0);
+        g.assert_publication(head, 0);
+        assert_eq!(g.pushes.len(), fail);
+        assert_eq!(g.doorbells.get(), 0);
+
+    }
+}
+
+#[test]
+fn usb_pull_errors_stop_both_directions_without_a_timeout() {
+    for receive in [true, false] {
+        let mut g = G::new();
+        g.usb = true;
+        g.fail_pull = true;
+        g.shm_wr32(g.queues.cmdq_read_ptr(), 1).unwrap();
+        if receive {
+            assert_eq!(g.usb_msgq_wait(0, 1, 0), Err(-19));
+        }
+        assert_eq!(g.push_staged(1, &[], 0), Err((-19, false)));
+        assert_eq!(g.usb_msgq_wait(0, 1, 1_000_000), Err(-19));
+        assert_eq!(g.pulls, 1);
+        assert!(g.pushes.is_empty());
+        g.assert_publication(0,0);
+    }
+    let mut fresh = G::new();
+    fresh.usb = true;
+    assert_eq!(fresh.usb_msgq_wait(0, 1, 0), Ok(false));
+    assert_eq!(fresh.push_staged(2, &[], 1), Ok(()));
+    fresh.assert_publication(1,1);
 }
 
 #[test]
@@ -201,7 +284,7 @@ fn oversize_payload_keeps_cmdq_seq() {
     g.assert_publication(0, 0);
     assert_eq!(g.cmdq_seq, 7);
 }
-'''
+"""
 
 
 def main():
@@ -213,18 +296,40 @@ def main():
     args = parser.parse_args()
     kernel = args.kernel.read_text(encoding="utf-8")
     core = args.core.read_text(encoding="utf-8")
-    helpers = [extract_item(core, rf"^pub fn {name}\(")
-               for name in ("rd32", "rd64", "wr8", "wr32", "wr64", "frame_element")]
+    helpers = [
+        extract_item(core, rf"^pub fn {name}\(")
+        for name in (
+            "rd32",
+            "rd64",
+            "wr8",
+            "wr32",
+            "wr64",
+            "frame_element",
+            "queue_used_normalized",
+        )
+    ]
     helpers.append(extract_item(core, r"^pub const fn align_up\("))
     harness = FIXTURE
     for marker, item in {
         "@HELPERS@": "\n".join(helpers),
-        "@LE_GET@": extract_item(args.core.parent.parent.joinpath("le.rs").read_text(encoding="utf-8"),
-                                 r"^pub\(crate\) mod get\b"),
+        "@LE_GET@": extract_item(
+            args.core.parent.parent.joinpath("le.rs").read_text(encoding="utf-8"),
+            r"^pub\(crate\) mod get\b",
+        ),
         "@QUEUES@": extract_item(core, r"^pub struct Queues\b"),
         "@IMPL_QUEUES@": extract_item(core, r"^impl Queues\b"),
         "@FW_ERRNO@": extract_item(kernel, r"^fn fw_errno\("),
-        "@PUSH@": extract_item(kernel, r"^[ \t]*fn push\("),
+        "@PUSH@": "\n".join(
+            extract_item(kernel, rf"^[ \t]*fn {name}\(")
+            for name in (
+                "push",
+                "push_staged",
+                "usb_queue_ready",
+                "usb_queue_io",
+                "msgq_used_from",
+                "usb_msgq_wait",
+            )
+        ),
     }.items():
         harness = harness.replace(marker, item)
     if args.emit_only:
@@ -234,8 +339,19 @@ def main():
         source = Path(directory) / "cmdq_push.rs"
         binary = Path(directory) / "cmdq_push_tests"
         source.write_text(harness, encoding="utf-8")
-        subprocess.run([args.rustc, "--edition=2021", "--test", "-Dwarnings",
-                        str(source), "-o", str(binary)], check=True, timeout=60)
+        subprocess.run(
+            [
+                args.rustc,
+                "--edition=2021",
+                "--test",
+                "-Dwarnings",
+                str(source),
+                "-o",
+                str(binary),
+            ],
+            check=True,
+            timeout=60,
+        )
         subprocess.run([str(binary)], check=True, timeout=10)
 
 

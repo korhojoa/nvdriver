@@ -4,6 +4,7 @@
  * (src/nvidia/src/rmapi). */
 #include <linux/atomic.h>
 #include <linux/bitops.h>
+#include <linux/bitmap.h>
 #include <linux/cache.h>
 #include <linux/capability.h>
 #include <linux/cdev.h>
@@ -21,6 +22,7 @@
 #include <linux/fs.h>
 #include <linux/highmem.h>
 #include <linux/io.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/lockdep.h>
 #include <linux/miscdevice.h>
@@ -36,6 +38,7 @@
 #include <linux/poll.h>
 #include <linux/proc_fs.h>
 #include <linux/rcupdate.h>
+#include <linux/refcount.h>
 #include <linux/scatterlist.h>
 /* the firmware's console as stock nv_get_screen_info reads it (screen_info), where this kernel exports it */
 #if defined(NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY)
@@ -73,6 +76,314 @@
 #include "registry_adapter.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
+#if defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_EDU)
+static inline bool nv_rs_usb_dock_owns_phys(u64 phys) { (void)phys; return false; }
+static inline bool nv_rs_usb_direct_upload(void) { return false; }
+static inline bool nv_rs_usb_generic(void) { return false; }
+static inline bool nv_rs_usb_postlude(void) { return false; }
+#define nv_rs_pci_usb_queue(...) (-EOPNOTSUPP)
+#else
+#include "usb_dock_adapter.h"
+#endif
+
+static bool usb_dock_trace;
+module_param(usb_dock_trace, bool, 0644);
+MODULE_PARM_DESC(usb_dock_trace, "Log every successful RM alloc and memory map, to see which mappings a USB dock GPU needs (default: 0)");
+
+/* A GPU behind the USB dock has fake BARs with nothing behind them: a CPU access there could abort the
+ * bus. Every CPU mapping of one is refused and logged. True: refused. */
+static bool nv_rs_rmapi_dock_refuse(const char *what, u64 phys, u64 bytes)
+{
+    if (!nv_rs_usb_dock_owns_phys(phys))
+        return false;
+    pr_info("nvidia_rs: usb dock: %s refused (phys 0x%llx, 0x%llx bytes, pid %d %s)\n",
+            what, phys, bytes, task_pid_nr(current), current->comm);
+    return true;
+}
+
+/* Each USB BAR mapping has private host pages. The pump forwards live
+ * submissions from tracked queue and doorbell mappings. */
+static bool usb_dock_shadow_maps;
+module_param(usb_dock_shadow_maps, bool, 0644);
+MODULE_PARM_DESC(usb_dock_shadow_maps, "Back USB dock BAR mappings with private host pages (default: 0)");
+
+/* Keep the original loader option for installed services. */
+static unsigned int usb_dock_bar_probe_uid = UINT_MAX;
+module_param(usb_dock_bar_probe_uid, uint, 0400);
+MODULE_PARM_DESC(usb_dock_bar_probe_uid, "Enable live USB dock submission for this host UID");
+
+/* Keep admission fixed while mappings are live. */
+static bool usb_dock_multi_client = true;
+module_param(usb_dock_multi_client, bool, 0400);
+MODULE_PARM_DESC(usb_dock_multi_client, "USB dock: let more than one process of the usb_dock_bar_probe_uid user open the GPU at the same time (default: 1)");
+
+#include "usb_dock_state.h"
+
+struct nv_rs_dock_shadow {
+    refcount_t refs;
+    struct list_head probe_link;
+    struct mm_struct *mm;
+    struct nv_rs_pci *pci;
+    u64 bar_offset;
+    bool doorbell;
+    /* Doorbell maps: the page is mapped by the write fault and unmapped again by the pump, so each
+     * doorbell write after a pump faults (nv_rs_dock_bell_fault). */
+    bool rung;
+    unsigned long bell_start;
+    struct nv_rs_dock_mapping mapping;
+    struct nv_rs_rmapi_file *context; /* pinned by the VMA file until close */
+    struct nv_rs_dock_queue *state;
+    struct nv_rs_dock_pump *pump;
+    struct nv_rs_dock_client *owner;
+    u32 count;
+    unsigned long npages;
+    struct page *pages[];
+};
+
+static bool nv_rs_dock_probe_enabled(void)
+{
+    return usb_dock_bar_probe_uid != UINT_MAX &&
+           usb_dock_bar_probe_uid == __kuid_val(current_euid());
+}
+
+/* The mirror lock protects admission, mirror entries and upload references.
+ * Maps and mirrors pin each process until its last reference is dropped.
+ * A process has one UVM space per GPU. Only the configured UID may share. */
+static DEFINE_MUTEX(nv_rs_dock_mirror_lock);
+
+static DEFINE_MUTEX(nv_rs_dock_probe_lock);
+static LIST_HEAD(nv_rs_dock_probe_maps);
+/* The submission pump (nv_rs_dock_pump_work_fn), defined after the allocation records it copies through. */
+static void nv_rs_dock_pump_work_fn(struct work_struct *work);
+
+/* List changes take probe then routes. Polls only read immutable map
+ * identity under routes, so they never wait for the full USB batch. */
+static DEFINE_MUTEX(nv_rs_dock_routes_lock);
+
+#include "usb_dock_mapping.inc"
+
+static void nv_rs_dock_queue_free(struct nv_rs_dock_queue *state);
+
+static void nv_rs_dock_shadow_free(struct nv_rs_dock_shadow *shadow)
+{
+    unsigned long i;
+
+    for (i = 0; i < shadow->npages; i++)
+        if (shadow->pages[i])
+            __free_page(shadow->pages[i]);
+    if (shadow->pci)
+        nv_rs_pci_put(shadow->pci);
+    nv_rs_dock_queue_free(shadow->state);
+    kvfree(shadow);
+}
+
+static void nv_rs_dock_shadow_open(struct vm_area_struct *vma)
+{
+    struct nv_rs_dock_shadow *shadow = vma->vm_private_data;
+
+    refcount_inc(&shadow->refs);
+}
+
+extern int nv_rs_usb_map_open(struct nv_rs_dock_binding *, bool, bool, u32, u32, bool *);
+extern bool nv_rs_usb_map_close(struct nv_rs_dock_binding *);
+extern void nv_rs_usb_detach_queue(struct nv_rs_dock_shadow *);
+
+static void nv_rs_dock_shadow_close(struct vm_area_struct *vma)
+{
+    struct nv_rs_dock_shadow *shadow = vma->vm_private_data;
+
+    vma->vm_private_data = NULL;
+    if (!refcount_dec_and_test(&shadow->refs))
+        return;
+    mutex_lock(&nv_rs_dock_probe_lock);
+    nv_rs_usb_detach_queue(shadow);
+    mutex_lock(&nv_rs_dock_routes_lock);
+    list_del(&shadow->probe_link);
+    mutex_unlock(&nv_rs_dock_routes_lock);
+    if (shadow->pci) {
+        struct nv_rs_dock_stage *stage = nv_rs_pci_usb_stage(shadow->pci);
+
+        if (nv_rs_usb_map_close(&stage->binding))
+            nv_rs_dock_pump_retire(shadow->pump);
+        mutex_lock(&nv_rs_dock_mirror_lock);
+        nv_rs_dock_client_put(shadow->owner);
+        mutex_unlock(&nv_rs_dock_mirror_lock);
+    }
+    mutex_unlock(&nv_rs_dock_probe_lock);
+    nv_rs_dock_shadow_free(shadow);
+}
+
+static const struct vm_operations_struct nv_rs_dock_shadow_vm_ops = {
+    .open = nv_rs_dock_shadow_open,
+    .close = nv_rs_dock_shadow_close,
+    .may_split = nv_rs_dock_shadow_split,
+    .mremap = nv_rs_dock_shadow_move,
+};
+
+/* A doorbell write: map the shadow page so the write completes, and queue the pump. */
+static vm_fault_t nv_rs_dock_bell_fault(struct vm_fault *vmf)
+{
+    struct vm_area_struct *vma = vmf->vma;
+    struct nv_rs_dock_shadow *s = vma->vm_private_data;
+    unsigned long idx = (vmf->address - vma->vm_start) >> PAGE_SHIFT;
+    vm_fault_t ret;
+
+    if (!s || idx >= s->npages)
+        return VM_FAULT_SIGBUS;
+    ret = vmf_insert_pfn(vma, vmf->address & PAGE_MASK, page_to_pfn(s->pages[idx]));
+    WRITE_ONCE(s->rung, true);
+    mod_delayed_work(system_wq, &s->pump->work, 0);
+    return ret;
+}
+
+static const struct vm_operations_struct nv_rs_dock_bell_vm_ops = {
+    .open = nv_rs_dock_shadow_open,
+    .close = nv_rs_dock_shadow_close,
+    .may_split = nv_rs_dock_shadow_split,
+    .mremap = nv_rs_dock_shadow_move,
+    .fault = nv_rs_dock_bell_fault,
+};
+
+static int nv_rs_dock_file_get(struct nv_rs_pci *pci, struct nv_rs_rmapi_file *ctx, struct mm_struct *mm,
+                               u32 gpu_id, struct nv_rs_dock_client **owner);
+
+struct nv_rs_dock_shadow_request {
+    u64 phys, bytes, starts[2], lengths[2];
+    bool readable, writable, probe;
+};
+
+struct nv_rs_dock_shadow_plan {
+    struct nv_rs_dock_mapping mapping;
+    u64 offset;
+    bool track, doorbell;
+};
+
+extern int nv_rs_usb_plan_shadow(const struct nv_rs_dock_shadow_request *,
+                                 const struct nv_rs_dock_mapping *, struct nv_rs_dock_shadow_plan *);
+
+static int nv_rs_dock_probe_track(struct nv_rs_dock_shadow *shadow,
+                                  struct vm_area_struct *vma,
+                                  struct nv_rs_pci *pci, u32 gpu_id)
+{
+    struct nv_rs_dock_stage *stage;
+    bool first;
+    int rc;
+
+    if (!nv_rs_pci_get(pci))
+        return -ENODEV;
+    mutex_lock(&nv_rs_dock_probe_lock);
+    stage = nv_rs_pci_usb_stage(pci);
+    shadow->pump = nv_rs_dock_pump_slot(pci);
+    rc = nv_rs_usb_map_open(&stage->binding, shadow->pump != NULL, shadow->pump && shadow->pump->pci,
+                            shadow->pump ? shadow->pump->gpu_id : 0, gpu_id, &first);
+    if (!rc) {
+        shadow->context = vma->vm_file->private_data;
+        rc = nv_rs_dock_file_get(pci, shadow->context, vma->vm_mm, gpu_id, &shadow->owner);
+        if (rc)
+            nv_rs_usb_map_close(&stage->binding);
+    }
+    if (rc) {
+        mutex_unlock(&nv_rs_dock_probe_lock);
+        nv_rs_pci_put(pci);
+        return rc;
+    }
+    vm_flags_set(vma, VM_DONTCOPY);
+    pr_info("nvidia_rs: usb BAR probe: tracking %s map at BAR offset %#llx\n",
+            shadow->doorbell ? "doorbell" : "BAR1", shadow->bar_offset);
+    shadow->mm = vma->vm_mm;
+    shadow->pci = pci;
+    shadow->bell_start = vma->vm_start;
+    if (first)
+        nv_rs_dock_pump_attach(shadow->pump, pci, gpu_id);
+    mutex_lock(&nv_rs_dock_routes_lock);
+    list_add_tail(&shadow->probe_link, &nv_rs_dock_probe_maps);
+    mutex_unlock(&nv_rs_dock_routes_lock);
+    if (!shadow->doorbell)
+        mod_delayed_work(system_wq, &shadow->pump->work, 0);
+    mutex_unlock(&nv_rs_dock_probe_lock);
+    return 0;
+}
+
+static u32 nv_rs_dock_probe_read(const struct nv_rs_dock_shadow *shadow, unsigned int offset)
+{
+    void *page = kmap_local_page(shadow->pages[offset >> PAGE_SHIFT]);
+    u32 value = READ_ONCE(*(u32 *)(page + offset_in_page(offset)));
+
+    kunmap_local(page);
+    return value;
+}
+
+static void nv_rs_dock_write(const struct nv_rs_dock_shadow *shadow, unsigned int offset, u32 value)
+{
+    void *page = kmap_local_page(shadow->pages[offset >> PAGE_SHIFT]);
+
+    WRITE_ONCE(*(u32 *)(page + offset_in_page(offset)), value);
+    kunmap_local(page);
+}
+
+/* 0: shadowed; -EOPNOTSUPP: usb_dock_shadow_maps is off (refused); other: error. Only for the plain I/O mmap path,
+ * which sets no vm_ops of its own. */
+static int nv_rs_rmapi_dock_shadow(struct vm_area_struct *vma, const char *what,
+                                  u64 phys, struct nv_rs_pci *pci, u32 gpu_id,
+                                  const struct nv_rs_dock_mapping *mapping)
+{
+    unsigned long size = vma->vm_end - vma->vm_start, n = size >> PAGE_SHIFT, i;
+    struct nv_rs_dock_shadow *s;
+    struct nv_rs_dock_shadow_request request = {
+        .phys = phys, .bytes = size, .readable = !!(vma->vm_flags & VM_READ),
+        .writable = !!(vma->vm_flags & VM_WRITE),
+        .probe = nv_rs_dock_probe_enabled() && pci && nv_rs_pci_is_usb(pci),
+    };
+    struct nv_rs_dock_shadow_plan plan;
+    int rc;
+
+    if (!usb_dock_shadow_maps)
+        return -EOPNOTSUPP;
+    if (request.probe) {
+        struct pci_dev *pdev = nv_rs_pci_pdev(pci);
+
+        for (i = 0; i < ARRAY_SIZE(request.starts); i++) {
+            int resource = nv_rs_pci_bar_index(pdev, i);
+
+            request.starts[i] = pci_resource_start(pdev, resource);
+            request.lengths[i] = pci_resource_len(pdev, resource);
+        }
+    }
+    rc = nv_rs_usb_plan_shadow(&request, mapping, &plan);
+    if (rc)
+        return rc;
+    s = kvzalloc(struct_size(s, pages, n), GFP_KERNEL);
+    if (!s)
+        return -ENOMEM;
+    s->mapping = plan.mapping;
+    s->bar_offset = plan.offset;
+    s->doorbell = plan.doorbell;
+    s->npages = n;
+    refcount_set(&s->refs, 1);
+    INIT_LIST_HEAD(&s->probe_link);
+    vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
+    if (plan.doorbell)
+        vm_flags_set(vma, VM_PFNMAP | VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
+    for (i = 0; i < n && !rc; i++) {
+        s->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+        rc = !s->pages[i] ? -ENOMEM : plan.doorbell ? 0 :
+             remap_pfn_range(vma, vma->vm_start + (i << PAGE_SHIFT), page_to_pfn(s->pages[i]),
+                             PAGE_SIZE, vma->vm_page_prot);
+    }
+    if (!rc && plan.track)
+        rc = nv_rs_dock_probe_track(s, vma, pci, gpu_id);
+    pr_info("nvidia_rs: usb dock: %s shadowed by host pages (phys 0x%llx, 0x%lx bytes, prot %s%s, pid %d %s, rc %d)\n",
+            what, phys, size, (vma->vm_flags & VM_READ) ? "r" : "-", (vma->vm_flags & VM_WRITE) ? "w" : "-",
+            task_pid_nr(current), current->comm, rc);
+    if (rc) {
+        zap_vma_ptes(vma, vma->vm_start, size);
+        nv_rs_dock_shadow_free(s);
+        return rc;
+    }
+    vma->vm_private_data = s;
+    vma->vm_ops = plan.doorbell ? &nv_rs_dock_bell_vm_ops : &nv_rs_dock_shadow_vm_ops;
+    return 0;
+}
 #ifdef CONFIG_PROC_FS
 #ifdef __has_include
 #if __has_include(<generated/compile.h>)
@@ -576,7 +887,6 @@ static void nv_rs_gpu_nice_work_fn(struct work_struct *work)
     mutex_unlock(&nv_rs_rmapi_lock);
     nv_rs_gpu_nice_schedule_if_active(has_tracked);
 }
-#define NV_RS_RMAPI_MAX_GPUS 32
 #define NV_RS_ESC_RM_GET_EVENT_DATA 0x52
 #define NV_RS_ESC_REGISTER_FD 0xc9
 #define NV_RS_ESC_ALLOC_OS_EVENT 0xce
@@ -637,6 +947,8 @@ extern bool nv_rs_gpu_slot_validate_bar1(u32 minor, u32 generation, u64 aligned_
 struct nv_rs_dyn_bar1_map;
 
 struct nv_rs_rmapi_file {
+    struct nv_rs_dock_mapping dock_mapping; /* nv_rs_rmapi_alloc_lock */
+    int dock_error; /* terminal for this mapping file */
     u64 owner;
     int gpu;
     /* Generation of the device node the file was opened on: a file that outlives its GPU
@@ -660,6 +972,7 @@ struct nv_rs_rmapi_file {
     /* Deferred free so hardirq fast-post can drop `nv_rs_fast_nonstall_lock` before waking. */
     struct rcu_head rcu;
 };
+
 struct nv_rs_rmapi_gpu_node {
     struct miscdevice misc;
     char name[32];
@@ -953,6 +1266,7 @@ struct nv_rs_rmapi_alloc {
     u32 cache;
     bool contiguous;
     bool user_pinned;
+    u64 pinned_va; /* CPU base of the pinned allocation */
     bool kms_pages;
     bool writable;
     /* Pre-mapped DMA addresses owned externally (e.g. imported PRIME DMA-BUF sg_table
@@ -2847,6 +3161,187 @@ static struct nv_rs_rmapi_alloc *nv_rs_rmapi_alloc_find(u64 token)
     return nv_rs_alloc_reg_find(token);
 }
 
+/* ---- USB dock: video-memory mirrors of host memory in a GPU address space ----
+ *
+ * Behind the dock the GPU reaches only its own video memory and the dock's SRAM. A host allocation
+ * that UVM maps into a dock GPU's address space (uvm_node.rs map_external) gets a mirror in video
+ * memory instead, and the GPU's page tables point there. The submission pump (nv_rs_dock_probe_submit)
+ * keeps the two copies in step for what the GPU uses: it copies each new pushbuffer segment to the
+ * mirror, decodes it, copies the ranges the GPU will read (semaphores, copy sources, launch
+ * descriptors) to the mirror before ringing the doorbell, and copies the ranges the GPU writes
+ * (semaphores, copy and inline-to-memory destinations) back to host memory on the next pumps. */
+static u64 nv_rs_ulong_lower_bound(const unsigned long *sorted, u64 count, unsigned long target)
+{
+    u64 lo = 0, hi = count;
+
+    while (lo < hi) {
+        u64 mid = lo + ((hi - lo) >> 1);
+        unsigned long v = sorted[mid];
+
+        if (v < target)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+
+static int nv_rs_dock_read_get(struct nv_rs_pci *pci, u64 off, u32 *get)
+{
+    struct nv_rs_dock_stage *stage = nv_rs_pci_usb_stage(pci);
+    u64 t;
+    int rc;
+
+    rc = nv_rs_dock_flush(pci);
+    if (rc)
+        return rc;
+    t = ktime_get_ns();
+    rc = nv_rs_pci_usb_bar_rw32(pci, 1, off, get, false);
+
+    stage->stats.get[0]++;
+    stage->stats.get[1] += ktime_get_ns() - t;
+    return rc;
+}
+
+int nv_rs_dock_bar_xfer(struct nv_rs_pci *pci, u64 rel, void *buf, u64 n, bool write, u32 pieces)
+{
+    struct nv_rs_dock_stage *stage = nv_rs_pci_usb_stage(pci);
+    u64 t = ktime_get_ns();
+    int rc;
+
+    if (pieces && usb_dock_trace)
+        pr_info("nvidia_rs: usb dock trace: held write %#llx +%#llx (%u pieces)\n", rel, n, pieces);
+    rc = nv_rs_pci_usb_wc_block(pci, rel, buf, n, write);
+    if (rc && pieces)
+        pr_info_ratelimited("nvidia_rs: usb dock: BAR1 write of %#llx +%#llx failed (%d)\n", rel, n, rc);
+
+    stage->stats.bar[!write][0]++;
+    stage->stats.bar[!write][1] += n;
+    stage->stats.bar[!write][2] += ktime_get_ns() - t;
+    return rc;
+}
+
+/* Large mirror copies go through the dock SRAM: the dock takes a bulk transfer into its SRAM at USB speed,
+ * and the kernel copy-engine channel (usb_dock_scrub.rs) copies between the SRAM and video memory. BAR1
+ * writes run at about 4 MB/s and reads at about 1 MB/s. SRAM [0x14000, 0x68000) is free once GSP-RM runs
+ * (the status queue is below it, the page table and command queue above: USB_SRAM_* in ga10x_gsp.rs).
+ * The worker acquires the RM lock before decoding a queue because the
+ * copy-engine channel belongs to RM. */
+static bool usb_dock_sram_copy = true;
+module_param(usb_dock_sram_copy, bool, 0644);
+MODULE_PARM_DESC(usb_dock_sram_copy, "USB dock: copy large mirror ranges through the dock SRAM (default: 1)");
+
+#include "usb_dock_memory.inc"
+
+extern int nv_rs_usb_sync(struct nv_rs_dock_client *, struct nv_rs_pci *, u64, u64, bool,
+                          void *, const struct nv_rs_dock_mirror *, u32, bool *);
+extern int nv_rs_usb_word(struct nv_rs_dock_client *, struct nv_rs_pci *, u64, u32, void *, bool, bool);
+
+static int nv_rs_dock_sync(struct nv_rs_dock_client *owner, struct nv_rs_pci *pci, u64 va, u64 len, bool upload,
+                           void *buf, const struct nv_rs_dock_mirror *m)
+{
+    return nv_rs_usb_sync(owner, pci, va, len, upload, buf, m, DOCK_SYNC_MAX,
+                          &nv_rs_pci_usb_stage(pci)->binding.client_rejected);
+}
+
+static int nv_rs_dock_sync_range(struct nv_rs_dock_client *owner, struct nv_rs_pci *pci, u64 va, u64 bytes, bool upload, bool *host_failure)
+{
+    return nv_rs_usb_sync(owner, pci, va, bytes, upload, NULL, NULL, DOCK_SYNC_MAX, host_failure);
+}
+
+int nv_rs_dock_peek(struct nv_rs_dock_client *owner, struct nv_rs_pci *pci, u64 va, u32 len, void *buf, bool gpu)
+{
+    return nv_rs_usb_word(owner, pci, va, len, buf, gpu, false);
+}
+
+int nv_rs_dock_poke(struct nv_rs_dock_client *owner, struct nv_rs_pci *pci, u64 va, u32 len, const void *buf, bool gpu)
+{
+    return nv_rs_usb_word(owner, pci, va, len, (void *)buf, gpu, true);
+}
+
+/* Fault and engine state for a channel that stopped: the dock delivers neither the fault interrupt nor
+ * the fault buffer (in host memory), but the registers keep their state. NV_PFB_PRI_MMU_FAULT_STATUS;
+ * fault buffers 0 (non-replayable) and 1 (replayable) GET and PUT (NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_
+ * BUFFER_GET/PUT(i), 0xb83008/0xb8300c + 32 i); NV_PGRAPH_STATUS. */
+static void nv_rs_dock_fault_regs(struct nv_rs_pci *pci, unsigned int ch)
+{
+    static const u32 regs[] = { 0x100cf8, 0xb83008, 0xb8300c, 0xb83028, 0xb8302c, 0x400700 };
+    u32 v[ARRAY_SIZE(regs)], i;
+
+    for (i = 0; i < ARRAY_SIZE(regs); i++)
+        if (nv_rs_pci_read32(pci, regs[i], &v[i]))
+            v[i] = 0xffffffff;
+    pr_info("nvidia_rs: usb dock: channel %u stopped: MMU fault status %#x, fault buffer 0 get %#x put %#x, buffer 1 get %#x put %#x, GR status %#x\n",
+            ch, v[0], v[1], v[2], v[3], v[4], v[5]);
+}
+
+static bool usb_dock_sync_pins;
+module_param(usb_dock_sync_pins, bool, 0644);
+MODULE_PARM_DESC(usb_dock_sync_pins, "USB dock: sync all writable user pins of this client at GA102 inline launches (default: 0)");
+
+/* Observe the successful RM map reply on the descriptor that mmap consumes. */
+void nv_rs_dock_map_reply(u32 fd, const struct nv_rs_dock_mapping *m)
+{
+    struct file *file = fget(fd);
+
+    if (!file)
+        return;
+    if (nv_rs_is_gpu_file(file) && file->private_data) {
+        struct nv_rs_rmapi_file *ctx = file->private_data;
+        struct nv_rs_file_map_record map;
+
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        if (nv_rs_file_map_get(ctx->owner, &map) && map.is_io &&
+            map.io_phys == m->phys && map.io_bytes == m->bytes)
+            ctx->dock_mapping = *m;
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    }
+    fput(file);
+}
+
+u32 nv_rs_rmapi_fast_post_nonstall(u32 gpu_id, u32 mask);
+
+extern int nv_rs_usb_comparison(u64 *va, bool write);
+
+static int nv_rs_dock_compare_param(u64 *va, bool write)
+{
+    int rc;
+
+    mutex_lock(&nv_rs_dock_probe_lock);
+    mutex_lock(&nv_rs_dock_mirror_lock);
+    rc = nv_rs_usb_comparison(va, write);
+    mutex_unlock(&nv_rs_dock_mirror_lock);
+    mutex_unlock(&nv_rs_dock_probe_lock);
+    return rc;
+}
+
+static int nv_rs_dock_compare_set(const char *val, const struct kernel_param *kp)
+{
+    u64 va;
+    int rc = kstrtou64(val, 0, &va);
+
+    return rc ? rc : nv_rs_dock_compare_param(&va, true);
+}
+
+static int nv_rs_dock_compare_get(char *buf, const struct kernel_param *kp)
+{
+    u64 va = 0;
+    int rc = nv_rs_dock_compare_param(&va, false);
+
+    return rc ? rc : scnprintf(buf, PAGE_SIZE, "%llu\n", va);
+}
+
+static const struct kernel_param_ops nv_rs_dock_compare_ops = {
+    .set = nv_rs_dock_compare_set,
+    .get = nv_rs_dock_compare_get,
+};
+module_param_cb(usb_dock_compare, &nv_rs_dock_compare_ops, NULL, 0644);
+MODULE_PARM_DESC(usb_dock_compare, "USB dock: compare a unique live mirror VA on its queue (0 cancels, ambiguous or busy returns EBUSY)");
+
+#define nv_rs_dock_first_page(s) ((s)->pages[0])
+#include "usb_dock_submit.inc"
+
 /* The kernel mapping of an allocation of this node is the page's own linear address for one page, as
  * nv_alloc_kernel_mapping returns at->page_table[pageIndex].virt_addr for it (580.178.04 nv.c:3730-3737), and a vmap
  * otherwise. Pinned user pages are always vmapped, as the original vmaps user memory of any size (isUserAllocatedMem,
@@ -3568,6 +4063,7 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     /* uncached or write-combined: every page lies in user mappings of that type (nv_rs_rmapi_user_cache) */
     alloc->kernel_uc = cache != 0;
     alloc->user_pinned = true;
+    alloc->pinned_va = address;
     alloc->writable = writable;
     alloc->sources = sources;
     alloc->source_count = source_count;
@@ -4678,25 +5174,9 @@ static int nv_rs_pfn_cmp(const void *a, const void *b)
     return 0;
 }
 
-static u64 nv_rs_pfn_lower_bound(const unsigned long *sorted, u64 count, unsigned long target)
-{
-    u64 lo = 0, hi = count;
-
-    while (lo < hi) {
-        u64 mid = lo + ((hi - lo) >> 1);
-        unsigned long v = sorted[mid];
-
-        if (v < target)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    return lo;
-}
-
 static bool nv_rs_pfn_in_sorted(const unsigned long *sorted, u64 count, unsigned long target)
 {
-    u64 index = nv_rs_pfn_lower_bound(sorted, count, target);
+    u64 index = nv_rs_ulong_lower_bound(sorted, count, target);
 
     return index < count && sorted[index] == target;
 }
@@ -4825,7 +5305,7 @@ static u64 nv_rs_rmapi_dma_map_pfn_rank(const struct nv_rs_rmapi_alloc *alloc,
 {
     if (dm->mapped_pfn_ranks)
         return dm->mapped_pfn_ranks[pg];
-    return nv_rs_pfn_lower_bound(alloc->sorted_pfns, alloc->sorted_pfn_count,
+    return nv_rs_ulong_lower_bound(alloc->sorted_pfns, alloc->sorted_pfn_count,
                                   page_to_pfn(alloc->pages[pg]));
 }
 
@@ -5631,7 +6111,7 @@ static void nv_rs_rmapi_dma_map_build_pfn_bits(struct nv_rs_rmapi_alloc *alloc,
         return;
     for (i = 0; i < dm->count; i++) {
         if (dm->mapped_pfn_ranks)
-            dm->mapped_pfn_ranks[i] = nv_rs_pfn_lower_bound(alloc->sorted_pfns, alloc->sorted_pfn_count,
+            dm->mapped_pfn_ranks[i] = nv_rs_ulong_lower_bound(alloc->sorted_pfns, alloc->sorted_pfn_count,
                                                            page_to_pfn(alloc->pages[i]));
         if (dm->encoded[i])
             nv_rs_rmapi_dma_map_note_pfn(alloc, dm, i);
@@ -7473,6 +7953,8 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
         int rc;
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         rc = nv_rs_file_map_insert_io(context->owner, io_phys, aligned_len, 3, 2);
+        if (!rc)
+            context->dock_mapping = (struct nv_rs_dock_mapping){ 0 };
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (rc == 0) {
             *address = user_addr;
@@ -7813,6 +8295,10 @@ u32 nv_rs_rmapi_os_kernel_map_register(u32 gpu_id, u64 offset, u64 length, u64 *
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
         goto out_put;
     }
+    if (nv_rs_rmapi_dock_refuse("kernel BAR0 map", bar0_start + offset, length)) {
+        rc = NV_RS_STATUS_NOT_SUPPORTED;
+        goto out_put;
+    }
     va = ioremap(bar0_start + offset, length);
     if (!va) {
         rc = NV_RS_STATUS_NO_MEMORY;
@@ -7843,6 +8329,10 @@ u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *add
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
         goto out_put;
     }
+    if (nv_rs_rmapi_dock_refuse("kernel BAR1 map", bar1_start + offset, length)) {
+        rc = NV_RS_STATUS_NOT_SUPPORTED;
+        goto out_put;
+    }
     va = ioremap_wc(bar1_start + offset, length);
     if (!va) {
         rc = NV_RS_STATUS_NO_MEMORY;
@@ -7869,6 +8359,10 @@ u32 nv_rs_rmapi_os_kernel_video_phys(u32 gpu_id, u64 offset, u64 length, u64 *ph
     bar1_len = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 1));
     if (!bar1_start || offset > (u64)bar1_len || length > (u64)bar1_len - offset) {
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        goto out_put;
+    }
+    if (nv_rs_rmapi_dock_refuse("kernel BAR1 address", bar1_start + offset, length)) {
+        rc = NV_RS_STATUS_NOT_SUPPORTED;
         goto out_put;
     }
     *phys_out = (u64)bar1_start + offset;
@@ -9315,6 +9809,9 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         if (build_reservation == SIZE_MAX)
             result = -ENOMEM;
     }
+    if (!result)
+        result = nv_rs_dock_channel_reply(request.command, (const u32 *)top, request.size,
+                                         (const u32 *)params, length);
     {
         bool has_nice_tsgs = (request.command == 0x2a || request.command == 0x2b) &&
                              nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
@@ -9483,9 +9980,9 @@ static vm_fault_t nv_rs_rmapi_userd_fault(struct vm_fault *vmf)
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         found = nv_rs_file_map_get(context->owner, &mapping);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
-        if (found && mapping.is_io && mapping.io_bytes == PAGE_SIZE)
-            result = vmf_insert_pfn_prot(vma, vmf->address, mapping.io_phys >> PAGE_SHIFT,
-                                         vma->vm_page_prot);
+        if (found && mapping.is_io && mapping.io_bytes == PAGE_SIZE) {
+            result = nv_rs_rmapi_io_fault(vmf, "user USERD map", mapping.io_phys);
+        }
     }
     mutex_unlock(&nv_rs_rmapi_userd_lock);
     return result;
@@ -9664,8 +10161,7 @@ static vm_fault_t nv_rs_dyn_bar1_fault(struct vm_fault *vmf)
             if (lo < sc->count) {
                 u64 seg_start = sc->segs[lo].end_off - sc->segs[lo].io_bytes;
                 u64 phys = sc->segs[lo].io_phys + (off - seg_start);
-                result = vmf_insert_pfn_prot(vma, vmf->address, phys >> PAGE_SHIFT,
-                                             vma->vm_page_prot);
+                result = nv_rs_rmapi_io_fault(vmf, "user BAR1 map (fault)", phys);
             }
         }
     }
@@ -9970,6 +10466,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
     struct nv_rs_file_map_record mapping;
+    struct nv_rs_dock_mapping dock_mapping;
     struct nv_rs_rmapi_alloc *alloc;
     unsigned long address = vma->vm_start;
     u64 pages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
@@ -10004,6 +10501,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
     }
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     has_map = nv_rs_file_map_get(context->owner, &mapping);
+    dock_mapping = context->dock_mapping;
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     mutex_unlock(&nv_rs_rmapi_userd_lock);
     if (!has_map)
@@ -10014,6 +10512,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         struct pci_dev *pdev = NULL;
         struct device *plat_dev = NULL;
         unsigned long flags;
+        u32 dock_gpu_id = 0;
         int rc;
         if (!size || size > mapping.io_bytes) {
 
@@ -10024,6 +10523,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         if (nv_rs_rmapi_gpu_nodes[context->gpu].live &&
             nv_rs_rmapi_gpu_nodes[context->gpu].generation == context->generation) {
+            dock_gpu_id = nv_rs_rmapi_gpu_nodes[context->gpu].gpu_id;
             if (nv_rs_rmapi_gpu_nodes[context->gpu].owner)
                 pci = nv_rs_gpu_owner_pci_get(nv_rs_rmapi_gpu_nodes[context->gpu].owner);
             else if (nv_rs_rmapi_gpu_nodes[context->gpu].pdev)
@@ -10062,6 +10562,14 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
             rc = 0;
             for (seg_i = 0; seg_i < sc->count && rem > 0; seg_i++) {
                 unsigned long take = (unsigned long)min_t(u64, rem, sc->segs[seg_i].io_bytes);
+                if (nv_rs_usb_dock_owns_phys(sc->segs[seg_i].io_phys)) {
+                    rc = nv_rs_rmapi_dock_shadow(vma, "user I/O map (segments)",
+                                                 sc->segs[seg_i].io_phys, NULL, dock_gpu_id, NULL);
+                    if (rc == -EOPNOTSUPP)
+                        nv_rs_rmapi_dock_refuse("user I/O map (segment)", sc->segs[seg_i].io_phys, take);
+                    rem = 0;
+                    break;
+                }
                 rc = remap_pfn_range(vma, cur_addr, sc->segs[seg_i].io_phys >> PAGE_SHIFT,
                                      take, vma->vm_page_prot);
                 if (rc)
@@ -10071,6 +10579,10 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
             }
             if (!rc && rem != 0)
                 rc = -ERANGE;
+        } else if (nv_rs_usb_dock_owns_phys(mapping.io_phys)) {
+            rc = nv_rs_rmapi_dock_shadow(vma, "user I/O map", mapping.io_phys, pci, dock_gpu_id, &dock_mapping);
+            if (rc == -EOPNOTSUPP)
+                nv_rs_rmapi_dock_refuse("user I/O map", mapping.io_phys, size);
         } else {
             rc = remap_pfn_range(vma, vma->vm_start, mapping.io_phys >> PAGE_SHIFT,
                                  size, vma->vm_page_prot);
@@ -10475,24 +10987,6 @@ u32 nv_rs_rmapi_nonstall_fast_take_unposted(u32 gpu_id, u32 mask)
     return unposted;
 }
 #endif
-
-static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
-{
-    struct nv_rs_rmapi_file *context = file->private_data;
-    if (!(file->f_flags & O_NONBLOCK) && wait) {
-        poll_wait(file, &context->wait, wait);
-        /* Order waitqueue insertion before the lock-free pending check below on all kernels
-         * (Linux v6.0..v6.12 poll_wait lacks a full barrier before upstream cacd9ae4bf80). */
-        smp_mb();
-    }
-    /* Fast-skip atomic LOCK BTR when no dataless event is pending (memory-ordered after poll_wait). */
-    if (!test_bit(0, &context->events))
-        return 0;
-    /* Report a posted dataless event once, matching stock `nvidia_poll`. */
-    if (test_and_clear_bit(0, &context->events))
-        return EPOLLPRI | EPOLLIN;
-    return 0;
-}
 
 static const struct file_operations nv_rs_rmapi_operations = {
     .owner = THIS_MODULE, .open = nv_rs_rmapi_open, .release = nv_rs_rmapi_release,
@@ -11015,8 +11509,15 @@ void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci)
 }
 #endif
 
-void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
+void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
 {
+    struct nv_rs_pci *pci = nv_rs_gpu_owner_pci_get(owner);
+
+    if (pci) {
+        if (nv_rs_pci_is_usb(pci))
+            nv_rs_dock_disconnect(pci);
+        nv_rs_pci_put(pci);
+    }
     nv_rs_rmapi_node_gpu_remove_dev(pci_domain_nr(pdev->bus), pdev->bus->number,
                                     PCI_SLOT(pdev->devfn), pdev);
 }
@@ -12058,6 +12559,11 @@ void nv_rs_rmapi_node_exit(void)
 {
     int status;
 
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(nv_rs_dock_pumps); i++)
+        if (nv_rs_dock_pumps[i].initialized)
+            cancel_delayed_work_sync(&nv_rs_dock_pumps[i].work);
     if (!nv_rs_rmapi_state)
         return;
     smp_store_release(&nv_rs_std_major_ready, false);

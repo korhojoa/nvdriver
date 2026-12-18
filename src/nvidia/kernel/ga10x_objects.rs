@@ -237,6 +237,24 @@ impl Objects {
             .position(|c| c.handle != 0 && c.client == client && c.handle == handle)
     }
 
+    // A second context may share the RM client. Its new group is visible
+    // before CUDA allocates the mapped ring. Keep that allocation near.
+    pub(crate) fn dock_queues_bound(&self, client: u32) -> bool {
+        let mut bound = false;
+        for t in &self.tsg {
+            if t.handle == 0 || t.implicit || t.client != client {
+                continue;
+            }
+            if !self.chan.iter().any(|c| {
+                c.handle != 0 && c.client == client && c.tsg == t.handle && c.userd_mem != 0
+            }) {
+                return false;
+            }
+            bound = true;
+        }
+        bound
+    }
+
     pub(crate) fn channel_tsg(&self, client: u32, handle: u32) -> Option<u32> {
         self.chan
             .iter()
@@ -2393,6 +2411,10 @@ pub(crate) fn media_object_alloc(
 }
 
 // ---- channel queries and controls the kernel side answers ----
+pub(crate) fn has_live_channels(g: &Ga10xGpu) -> bool {
+    g.objs.chan.iter().any(|channel| channel.handle != 0)
+}
+
 /// A channel of `client` whose USERD or error notifier is the client's memory object `memory`: `(channel, group)`.
 pub(crate) fn channel_using_memory(g: &Ga10xGpu, client: u32, memory: u32) -> Option<(u32, u32)> {
     if memory == 0 {
@@ -2969,6 +2991,33 @@ mod tests {
         );
         assert_eq!(res, Ok(0));
         assert!(entry_cleared);
+    }
+
+    #[test]
+    fn dock_new_group_keeps_identity_space_until_userd_is_bound() {
+        let gpu = 0x30000;
+        let client = 0xc1d00004;
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                let objects = &mut crate::ga10x::get(gpu).unwrap().objs;
+                assert!(!objects.dock_queues_bound(client));
+                for (i, group) in [0x17, 0x1c].into_iter().enumerate() {
+                    objects.tsg[i].client = client;
+                    objects.tsg[i].handle = group;
+                    assert!(!objects.dock_queues_bound(client));
+                    objects.test_seed_chan(i, client, group, group + 10, i as u32);
+                    objects.chan[i].tsg = group;
+                    assert!(!objects.dock_queues_bound(client));
+                    objects.chan[i].userd_mem = group + 2;
+                    assert!(objects.dock_queues_bound(client));
+                    assert!(!objects.dock_queues_bound(client + 1));
+                }
+                objects.chan[1].handle = 0;
+                assert!(!objects.dock_queues_bound(client));
+                objects.tsg[1].handle = 0;
+                assert!(objects.dock_queues_bound(client));
+            })
+        });
     }
 
     #[test]

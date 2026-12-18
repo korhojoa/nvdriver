@@ -357,6 +357,7 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_current_comm, uint8_t *, size_t)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_radix3_usb_stream, void *, u32, u32, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_gr_reset, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
@@ -371,7 +372,6 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_fill32, void *, u64, u32, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_words, void *, u64, const u32 *, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_put_tgid, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_read64, void *, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
@@ -413,6 +413,12 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
     *value = *gsp_reg(offset);
     return 0;
 }
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_pci_is_usb, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_usb_sram_read, void *, u32, uint8_t *, u64)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_usb_pipe, void *, void *, int (*)(void *, void *))
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_usb_sram_write, void *, u32, const uint8_t *, u64)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_usb_vram_write, void *, u64, const uint8_t *, u64)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_usb_wc_read32, void *, u64, u32 *)
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
     if (pci)
@@ -475,3 +481,12 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return false; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
+
+bool nv_rs_usb_direct_upload(void) { return false; }
+unsigned int nv_rs_usb_half_slots(void) { return 10; }
+bool nv_rs_usb_generic(void) { return false; }
+bool nv_rs_usb_list_sample(void) { return false; }
+void nv_rs_dock_new_batch(void *queue) { (void)queue; }
+bool nv_rs_usb_postlude(void) { return false; }
+bool nv_rs_usb_short_dispatch(void) { return false; }
+unsigned int nv_rs_usb_dispatch_limit(void) { return 0; }

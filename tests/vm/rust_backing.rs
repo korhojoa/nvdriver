@@ -87,6 +87,44 @@ mod timeout_runtime;
 mod timer_event;
 #[path = "timer_event.rs"]
 mod timer_event_test;
+use nv_rs_core::{heapsort_by_key, le};
+#[path = "../../src/nvidia/kernel/usb_dock_batch.rs"]
+mod usb_dock_batch;
+#[path = "../../src/nvidia/kernel/usb_dock_config.rs"]
+mod usb_dock_config;
+#[path = "../../src/nvidia/kernel/usb_dock_layout.rs"]
+mod usb_dock_layout;
+#[path = "../../src/nvidia/kernel/usb_dock_completion.rs"]
+mod usb_dock_completion;
+#[path = "../../src/nvidia/kernel/usb_dock_method.rs"]
+mod usb_dock_method;
+#[path = "../../src/nvidia/kernel/usb_dock_mirror.rs"]
+mod usb_dock_mirror;
+#[path = "../../src/nvidia/kernel/usb_dock_packet.rs"]
+mod usb_dock_packet;
+#[path = "../../src/nvidia/kernel/usb_dock_pump.rs"]
+mod usb_dock_pump;
+#[path = "../../src/nvidia/kernel/usb_dock_recovery.rs"]
+mod usb_dock_recovery;
+#[path = "../../src/nvidia/kernel/usb_dock_semaphore.rs"]
+mod usb_dock_semaphore;
+#[path = "../../src/nvidia/kernel/usb_dock_worker.rs"]
+mod usb_dock_worker;
+// The EDU guest links the scheduling adapter without GSP firmware.
+mod ga10x_gsp {
+    pub fn sleep_us(us: u32) {
+        let _ = super::scheduling::LinuxScheduling.delay_us(us);
+    }
+}
+#[path = "../../src/nvidia/kernel/usb_dock_writeback.rs"]
+mod usb_dock_writeback;
+#[path = "../../src/nvidia/kernel/usb_dock_transport.rs"]
+mod usb_dock_transport;
+#[path = "../../src/nvidia/kernel/usb_dock_upload.rs"]
+mod usb_dock_upload;
+// The EDU stub stands in for usb_dock_stage.rs under the same module name.
+#[path = "usb_stage.rs"]
+mod usb_dock_stage;
 use core::{
     ffi::c_void,
     mem::{self, MaybeUninit},

@@ -25,6 +25,7 @@ use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
     fn nv_rs_pci_context_wc_flush();
+    fn nv_rs_pci_is_usb(pci: *mut c_void) -> bool;
     fn nv_rs_ga10x_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
     fn nv_rs_ga10x_bar0_write_vram_ptes(
         pci: *mut c_void,
@@ -49,6 +50,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_wc_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_wc_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_wc_read64(pci: *mut c_void, rel_off: u64, value: *mut u64) -> i32;
+    fn nv_rs_pci_usb_wc_read32(pci: *mut c_void, rel: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_wc_write64(pci: *mut c_void, rel_off: u64, value: u64) -> i32;
     fn nv_rs_pci_bar1_wc_write_words(
         pci: *mut c_void,
@@ -106,6 +108,17 @@ pub(crate) const SPARSE_PDE: u64 = 0x8;
 /// `VOL = TRUE (1 << 3)`. Reads return 0 and writes are silently dropped without MMU fault.
 pub(crate) const SPARSE_PTE: u64 = 0x8;
 
+/// Behind the USB dock, host-memory mirrors of this size or more go to the area outside BAR1: the
+/// kernel pool (inside BAR1, which is at most 256 MiB) keeps the page tables and the small mirrors.
+/// More than libcuda's 4 MiB pushbuffer and semaphore buffers: their pieces must go through BAR1,
+/// as the SRAM path needs the RM API lock, which a CUDA call can hold while it waits for the GPU.
+const MIRROR_FAR_MIN: u64 = 16 << 20;
+const MIRROR_AREA_BYTES: u64 = 1 << 30;
+const MIRROR_PAGE: u64 = 2 << 20;
+const MIRROR_AREA_PAGES: usize = (MIRROR_AREA_BYTES / MIRROR_PAGE) as usize;
+/// `alloc_usb_mirror`: the mirror is outside BAR1 (the pump copies it through the dock SRAM).
+pub(crate) const NO_BAR1: u64 = u64::MAX;
+
 /// The memory side of one GA10x GPU. Valid all-zero.
 pub(crate) struct Ga10xMem {
     pub regs: Regs,
@@ -131,6 +144,10 @@ pub(crate) struct Ga10xMem {
     pub int_used: u64,
     pub int_peak: u64,
     int_pages: usize,
+    /// Behind the USB dock: video memory outside BAR1 for large host-memory mirrors,
+    /// `[mirror_base, mirror_base + MIRROR_AREA_BYTES)` in 2 MiB pages (bit set: in use); 0: none.
+    pub mirror_base: u64,
+    mirror_map: [u64; MIRROR_AREA_PAGES / 64],
     /// VRAM [0, bar1_mapped) is at BAR1 [0, bar1_mapped).
     pub bar1_mapped: u64,
     /// True when `[int_floor, int_top)` is write-combining mapped through BAR1 (`nv_rs_pci_bar1_wc_*`).
@@ -193,6 +210,45 @@ impl Ga10xMem {
         self.int_top = plan.int_top;
         self.client_base = plan.client_base;
         self.client_last = plan.client_last;
+        // Behind the USB dock only BAR1 (1:1 over the first `bar1_usable` bytes) takes streamed writes;
+        // the BAR0 window takes one word per round trip. The kernel-side pool, which is zeroed and holds
+        // the page tables, goes to the bottom of the heap inside BAR1, and user memory above it.
+        let usb_floor = fw::align_up(info.heap_base, 0x20_0000);
+        let int_bytes = plan.int_top - plan.int_floor;
+        if unsafe { nv_rs_pci_is_usb(pci) }
+            && plan.int_floor > plan.client_base
+            && usb_floor + int_bytes <= bar1_usable.min(bar1_size)
+        {
+            self.int_floor = usb_floor;
+            self.int_top = usb_floor + int_bytes;
+            self.client_base = self.int_top;
+            self.client_last = plan.int_top - 1;
+            crate::ga10x_gsp::note(
+                pci,
+                b"usb dock: kernel-side video memory moved into BAR1 (from, to, user from, to)\0",
+                self.int_floor,
+                self.int_top,
+                self.client_base,
+                self.client_last,
+            );
+        }
+        self.mirror_base = 0;
+        for w in self.mirror_map.iter_mut() {
+            *w = 0;
+        }
+        let top = (self.client_last + 1) & !(MIRROR_PAGE - 1);
+        if unsafe { nv_rs_pci_is_usb(pci) } && top >= self.client_base + 4 * MIRROR_AREA_BYTES {
+            self.mirror_base = top - MIRROR_AREA_BYTES;
+            self.client_last = self.mirror_base - 1;
+            crate::ga10x_gsp::note(
+                pci,
+                b"usb dock: video memory for large host-memory mirrors (from, to)\0",
+                self.mirror_base,
+                top,
+                0,
+                0,
+            );
+        }
         self.vram_limit_bytes =
             nv_rs_core::mmu::vram::effective_vram_limit_bytes(info.fb_length, limit_mb);
         let p = crate::ga10x_gsp::alloc_zeroed(self.int_pages / 8).cast::<u64>();
@@ -226,7 +282,7 @@ impl Ga10xMem {
     }
 
     #[inline(always)]
-    fn pt_wc_off(&self, fb: u64, bytes: u64) -> Option<u64> {
+    pub(super) fn pt_wc_off(&self, fb: u64, bytes: u64) -> Option<u64> {
         if self.pt_wc
             && fb >= self.int_floor
             && fb.checked_add(bytes).is_some_and(|end| end <= self.int_top)
@@ -274,6 +330,74 @@ impl Ga10xMem {
         self.regs.try_wr(a, v)
     }
 
+    pub(crate) fn usb_dock(&self) -> bool {
+        unsafe { nv_rs_pci_is_usb(self.regs.0) }
+    }
+
+    /// Allocates a zeroed UVM table in VRAM and returns its offset in the
+    /// BAR1 window that stays mapped for this GPU's kernel pool.
+    pub(crate) fn alloc_usb_uvm_table(&mut self) -> Option<(u64, u64)> {
+        let address = self.alloc(0x1000, 0x1000)?;
+        let Some(window_offset) = self.pt_wc_off(address, 0x1000) else {
+            self.free(address, 0x1000);
+            return None;
+        };
+        Some((address, window_offset))
+    }
+
+    /// Allocates the video-memory mirror of a host range behind the USB dock and
+    /// returns its address and its offset in the kernel pool's BAR1 window, or [`NO_BAR1`] for a
+    /// mirror in the area outside BAR1 (large ones, or when the pool is full). Not zeroed here: the
+    /// caller zeroes it with the copy engine (`gsp_route::zero_video_on`), as the CPU writes
+    /// video memory over the dock at about 4 MB/s.
+    pub(crate) fn alloc_usb_mirror(&mut self, bytes: u64, align: u64) -> Option<(u64, u64)> {
+        if bytes >= MIRROR_FAR_MIN
+            && let Some(address) = self.alloc_mirror_far(bytes)
+        {
+            return Some((address, NO_BAR1));
+        }
+        if let Some(address) = self.alloc_inner(bytes, align, false, false) {
+            if let Some(window_offset) = self.pt_wc_off(address, bytes) {
+                return Some((address, window_offset));
+            }
+            self.free(address, bytes);
+        }
+        self.alloc_mirror_far(bytes)
+            .map(|address| (address, NO_BAR1))
+    }
+
+    /// First fit of whole 2 MiB pages in the mirror area.
+    fn alloc_mirror_far(&mut self, bytes: u64) -> Option<u64> {
+        if self.mirror_base == 0 || bytes == 0 {
+            return None;
+        }
+        let n = bytes.div_ceil(MIRROR_PAGE) as usize;
+        let mut start = 0usize;
+        while start + n <= MIRROR_AREA_PAGES {
+            match (start..start + n).find(|&k| self.mirror_map[k / 64] >> (k % 64) & 1 != 0) {
+                Some(used) => start = used + 1,
+                None => {
+                    for k in start..start + n {
+                        self.mirror_map[k / 64] |= 1 << (k % 64);
+                    }
+                    return Some(self.mirror_base + start as u64 * MIRROR_PAGE);
+                }
+            }
+        }
+        None
+    }
+
+    /// Caller holds the live dock PCI handle and owns the aligned shadow
+    /// words through the synchronous transfer.
+    pub(crate) unsafe fn write_usb_uvm_table(
+        pci: *mut c_void,
+        offset: u64,
+        words: *const u32,
+        count: u32,
+    ) -> bool {
+        unsafe { nv_rs_pci_bar1_wc_write_words(pci, offset, words, count) == 0 }
+    }
+
     /// Writes `words` sequentially within a single 64 KiB BAR0 window (or via BAR1 WC when in kernel pool).
     pub fn wr32_words(&self, fb: u64, words: &[u32]) {
         if words.is_empty() {
@@ -312,6 +436,20 @@ impl Ga10xMem {
         } else {
             Err(ETIMEDOUT)
         }
+    }
+
+    /// One word of video memory: behind the USB dock, through BAR1 in one read when the kernel
+    /// pool's window holds it (the BAR0 window costs a second read), else through the BAR0 window.
+    pub fn rd32_fast(&self, fb: u64) -> u32 {
+        if self.usb_dock()
+            && let Some(rel) = self.pt_wc_off(fb, 4)
+        {
+            let mut v = 0u32;
+            if unsafe { nv_rs_pci_usb_wc_read32(self.regs.0, rel, &mut v) } == 0 {
+                return v;
+            }
+        }
+        self.rd32(fb)
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
@@ -496,7 +634,7 @@ impl Ga10xMem {
     /// `size` bytes at an address aligned to `align` (a power of two), zeroed; `None` when the area is full.
     #[inline(never)]
     pub fn alloc(&mut self, size: u64, align: u64) -> Option<u64> {
-        self.alloc_inner(size, align, false)
+        self.alloc_inner(size, align, false, true)
     }
 
     /// Like [`Self::alloc`], but places the allocation as high as possible in `[int_floor, int_top)`
@@ -505,11 +643,12 @@ impl Ga10xMem {
     /// boundary.
     #[inline(never)]
     fn alloc_top(&mut self, size: u64, align: u64) -> Option<u64> {
-        self.alloc_inner(size, align, true)
+        self.alloc_inner(size, align, true, true)
     }
 
+    /// `zero`: false skips zeroing (USB dock mirrors only; see `alloc_usb_mirror`).
     #[inline(never)]
-    fn alloc_inner(&mut self, size: u64, align: u64, top_down: bool) -> Option<u64> {
+    fn alloc_inner(&mut self, size: u64, align: u64, top_down: bool, zero: bool) -> Option<u64> {
         if self.map.is_null() || size == 0 {
             return None;
         }
@@ -573,7 +712,7 @@ impl Ga10xMem {
             self.int_used += (n as u64) << 12;
             self.int_peak = self.int_peak.max(self.int_used);
             let pa = self.int_floor + ((i as u64) << 12);
-            if self.fill(pa, 0, (n as u64) << 12).is_err() {
+            if zero && self.fill(pa, 0, (n as u64) << 12).is_err() {
                 self.free(pa, size);
                 return None;
             }
@@ -594,6 +733,17 @@ impl Ga10xMem {
     #[inline(never)]
     pub fn free(&mut self, pa: u64, size: u64) {
         if pa == 0 || size == 0 || self.map.is_null() {
+            return;
+        }
+        if self.mirror_base != 0
+            && pa >= self.mirror_base
+            && pa < self.mirror_base + MIRROR_AREA_BYTES
+        {
+            let start = ((pa - self.mirror_base) / MIRROR_PAGE) as usize;
+            let end = (start + size.div_ceil(MIRROR_PAGE) as usize).min(MIRROR_AREA_PAGES);
+            for k in start..end {
+                self.mirror_map[k / 64] &= !(1u64 << (k % 64));
+            }
             return;
         }
         let size = fw::align_up(size, 0x1000);

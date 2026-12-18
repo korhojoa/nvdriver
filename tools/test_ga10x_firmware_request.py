@@ -12,17 +12,19 @@ No kernel, firmware installation, GPU or Cargo dependency is required.
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 
 def extract_item(source: str, pattern: str) -> str:
     matches = list(re.finditer(pattern, source, re.MULTILINE))
     if len(matches) != 1:
-        raise ValueError(f"expected one declaration for {pattern!r}, found {len(matches)}")
+        raise ValueError(
+            f"expected one declaration for {pattern!r}, found {len(matches)}"
+        )
     start = matches[0].start()
     opening = source.find("{", matches[0].end())
     if opening < 0:
@@ -65,12 +67,12 @@ def extract_item(source: str, pattern: str) -> str:
             elif source[index] == "}":
                 depth -= 1
                 if depth == 0:
-                    return source[start:index + 1]
+                    return source[start : index + 1]
             index += 1
     raise ValueError("unclosed declaration")
 
 
-FIXTURE = r'''
+FIXTURE = r"""
 #![allow(dead_code)]
 use core::{ffi::c_void, ptr};
 use std::{cell::RefCell, collections::{HashMap, HashSet, VecDeque}, ffi::CStr};
@@ -564,10 +566,15 @@ mod attach {
     const EBUSY: i32 = -16;
     const ENOMEM: i32 = -12;
 
+    @USB_FLUSH_CONSTANTS@
+    unsafe fn nv_rs_pci_is_usb(pci: *mut c_void) -> bool {
+        unsafe { (*pci.cast::<Device>()).usb }
+    }
     fn gmc_active() -> bool { false }
 
     #[derive(Default)]
     struct Device {
+        usb: bool,
         wpr2_hi: u32,
         dma_opens: u32,
         bus_master: Vec<bool>,
@@ -629,7 +636,7 @@ mod attach {
     pub(crate) struct Ga10xGsp {
         pci: *mut c_void, regs: Regs, dma: LinuxDma, dma_open: bool, bus_master: BootBusMaster,
         fw_family: GspFirmwareChipFamily, sysmem_flush: FlushPage, sysmem_flush_programmed: bool,
-        gmc: bool, launch_reached: bool, suspend_gen: u64,
+        usb: bool, gmc: bool, launch_reached: bool, suspend_gen: u64,
     }
     impl Ga10xGsp {
         fn begin_provenance(&mut self) {}
@@ -653,6 +660,15 @@ mod attach {
     @ALLOC_STATE@
     @BOOT_FAILURE@
     @BOOT_ENTRY@
+
+    #[test]
+    fn usb_flush_uses_the_dock_page_instead_of_the_host_dma_address() {
+        let mut dev = Device { usb: true, ..Device::default() };
+        assert!(boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).is_ok());
+        let addr = USB_SRAM_BUS + USB_SRAM_FLUSH;
+        assert_eq!(dev.flush_writes, [(0x10_0c40, (addr >> 40) as u32),
+                                     (0x10_0c10, (addr >> 8) as u32)]);
+    }
 
     #[test]
     fn ga100_inherited_wpr2_refuses_attach_before_shared_dma() {
@@ -968,10 +984,12 @@ fn committed_new_pair_remains_owned_when_firmware_copy_fails() {
         let _ = events();
     }
 }
-'''
+"""
 
 
-def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware: str) -> str:
+def make_harness(
+    source: str, image: str, core: str, pci: str, le: str, firmware: str
+) -> str:
     method = extract_item(source, r"^[ \t]*fn gsprm_load\(")
     release = extract_item(image, r"^pub enum GspFwRelease\b")
     path = extract_item(image, r"^pub const fn firmware_filename_cstr_for_release\(")
@@ -980,19 +998,35 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
     # declarations; never substitute a fake filename/probe implementation.
     containers = []
     if re.search(r"^pub enum FirmwareContainer\b", image, re.MULTILINE):
-        for pattern in (r"^pub enum FirmwareContainer\b", r"^impl FirmwareContainer\b",
-                        r"^pub struct FirmwareFiles\b", r"^macro_rules! files\b",
-                        r"^impl FirmwareFiles\b"):
+        for pattern in (
+            r"^pub enum FirmwareContainer\b",
+            r"^impl FirmwareContainer\b",
+            r"^pub struct FirmwareFiles\b",
+            r"^macro_rules! files\b",
+            r"^impl FirmwareFiles\b",
+        ):
             containers.append(extract_item(image, pattern))
     alias = re.search(
         r"^pub\(crate\) use nv_rs_core::gpu::gsp_image::FirmwareRequestError as RequestError;",
-        firmware, re.MULTILINE)
+        firmware,
+        re.MULTILINE,
+    )
     if alias is None:
         raise ValueError("missing shared production RequestError alias")
     methods = ["booter_build", "booter_build_from_blob"]
-    methods += [name for name in ("booter_build_image", "booter_rebuild_for_release")
-                if re.search(rf"fn {name}\(", source)]
+    methods += [
+        name
+        for name in ("booter_build_image", "booter_rebuild_for_release")
+        if re.search(rf"fn {name}\(", source)
+    ]
     replacements = {
+        "@USB_FLUSH_CONSTANTS@": "\n".join(
+            re.findall(
+                r"^(?:pub\(crate\) )?const USB_SRAM_(?:BUS|FLUSH): u64 = [^;]+;",
+                source,
+                re.MULTILINE,
+            )
+        ),
         "@ALLOC_STATE@": extract_item(source, r"^pub\(crate\) fn alloc_state\("),
         "@BOOT_FAILURE@": extract_item(source, r"^pub\(crate\) struct BootFailure\b"),
         "@BOOT_ENTRY@": extract_item(source, r"^pub\(crate\) fn boot\("),
@@ -1003,8 +1037,12 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
         "@SETUP_SYSMEM_FLUSH@": extract_item(source, r"^[ \t]*fn setup_sysmem_flush\("),
         "@IS_TURING@": extract_item(core, r"^pub const fn is_turing\("),
         "@USES_TU_FALCONS@": extract_item(core, r"^pub const fn uses_tu_falcons\("),
-        "@RELEASE_ENUM@": release, "@PATH_FUNCTION@": path, "@LOAD_METHOD@": method,
-        "@BOOTER_METHODS@": "\n".join(extract_item(source, rf"^[ \t]*fn {name}\(") for name in methods),
+        "@RELEASE_ENUM@": release,
+        "@PATH_FUNCTION@": path,
+        "@LOAD_METHOD@": method,
+        "@BOOTER_METHODS@": "\n".join(
+            extract_item(source, rf"^[ \t]*fn {name}\(") for name in methods
+        ),
         "@FW_ERROR@": extract_item(core, r"^pub enum Error\b"),
         "@HS_UCODE@": extract_item(core, r"^pub struct HsUcode\b"),
         "@HS_UCODE_IMPL@": extract_item(core, r"^impl HsUcode\b"),
@@ -1016,14 +1054,18 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
         "@FW_ERRNO@": extract_item(source, r"^fn fw_errno\("),
         "@LE_GET@": extract_item(le, r"^pub\(crate\) mod get\b"),
         "@REQUESTED@": extract_item(firmware, r"^pub\(crate\) struct Requested\b"),
-        "@REQUEST_ALIAS@": alias.group().replace("use nv_rs_core::", "use crate::nv_rs_core::", 1),
+        "@REQUEST_ALIAS@": alias.group().replace(
+            "use nv_rs_core::", "use crate::nv_rs_core::", 1
+        ),
         "@CONTAINER_DECLARATIONS@": "\n".join(containers),
         "@REQUEST_ERROR@": extract_item(image, r"^pub enum FirmwareRequestError\b"),
         "@REQUEST_ERROR_IMPL@": extract_item(image, r"^impl FirmwareRequestError\b"),
         "@PROBE_ERROR@": extract_item(image, r"^pub enum FirmwareProbeError\b"),
         "@PROBE_POLICY@": extract_item(image, r"^pub enum FirmwareRetryPolicy\b"),
         "@PROBE_FUNCTION@": extract_item(image, r"^pub fn probe_firmware\b"),
-        "@REQUEST_CSTR@": extract_item(firmware, r"^pub\(crate\) unsafe fn request_cstr\("),
+        "@REQUEST_CSTR@": extract_item(
+            firmware, r"^pub\(crate\) unsafe fn request_cstr\("
+        ),
         "@DMA_BUF@": extract_item(source, r"^pub\(crate\) struct DmaBuf\b"),
         "@DMA_ALLOC@": extract_item(source, r"^[ \t]*pub fn alloc_into\("),
         "@DMA_FREE@": extract_item(source, r"^[ \t]*pub fn free\(&mut self, dma:"),
@@ -1043,14 +1085,20 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="src/nvidia/kernel/ga10x_gsp.rs")
     parser.add_argument("image", type=Path, help="src/nvidia/src/gpu/gsp_image.rs")
-    parser.add_argument("--core", type=Path, help="src/nvidia/src/gpu/ga10x_gsp.rs (defaults beside image)")
+    parser.add_argument(
+        "--core",
+        type=Path,
+        help="src/nvidia/src/gpu/ga10x_gsp.rs (defaults beside image)",
+    )
     parser.add_argument("--rustc", default="rustc")
     parser.add_argument("--emit-only", type=Path)
     args = parser.parse_args()
     try:
         core = args.core or args.image.with_name("ga10x_gsp.rs")
         harness = make_harness(
-            args.source.read_text(), args.image.read_text(), core.read_text(),
+            args.source.read_text(),
+            args.image.read_text(),
+            core.read_text(),
             args.source.with_name("pci.rs").read_text(),
             core.parent.parent.joinpath("le.rs").read_text(),
             args.source.with_name("firmware_pack.rs").read_text(),
@@ -1063,12 +1111,29 @@ def main() -> int:
             source = Path(directory) / "firmware_request.rs"
             binary = Path(directory) / "firmware-request-tests"
             source.write_text(harness)
-            compiled = subprocess.run([args.rustc, "--edition=2021", "--test", "-Dwarnings", str(source), "-o", str(binary)], timeout=60, check=False)
+            compiled = subprocess.run(
+                [
+                    args.rustc,
+                    "--edition=2021",
+                    "--test",
+                    "-Dwarnings",
+                    str(source),
+                    "-o",
+                    str(binary),
+                ],
+                timeout=60,
+                check=False,
+            )
             if compiled.returncode:
                 return compiled.returncode
-            return subprocess.run([str(binary), "--test-threads=1"], timeout=10, check=False).returncode
+            return subprocess.run(
+                [str(binary), "--test-threads=1"], timeout=10, check=False
+            ).returncode
     except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired) as error:
-        print(f"production Rust firmware-request tests could not run: {error}", file=sys.stderr)
+        print(
+            f"production Rust firmware-request tests could not run: {error}",
+            file=sys.stderr,
+        )
         return 1
 
 

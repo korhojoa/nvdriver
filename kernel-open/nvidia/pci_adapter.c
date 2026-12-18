@@ -29,6 +29,20 @@
 #endif
 #endif
 #include "pci_adapter.h"
+#ifndef NV_RS_PCI_HOST_FIXTURE
+#include <linux/vmalloc.h>
+#endif
+#if defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_EDU)
+static inline bool nv_rs_usb_dock_is(struct pci_dev *pdev) { (void)pdev; return false; }
+static inline int nv_rs_usb_dock_bar_fill32(struct pci_dev *d, u64 o, u32 v, u32 n) { (void)d; (void)o; (void)v; (void)n; return -ENODEV; }
+static inline int nv_rs_usb_dock_bar_read32(struct pci_dev *d, int r, u64 o, u32 *v) { (void)d; (void)r; (void)o; (void)v; return -ENODEV; }
+static inline int nv_rs_usb_dock_bar_write32(struct pci_dev *d, int r, u64 o, u32 v) { (void)d; (void)r; (void)o; (void)v; return -ENODEV; }
+static inline int nv_rs_usb_dock_bar_write_block(struct pci_dev *d, int r, u64 o, const void *s, size_t n) { (void)d; (void)r; (void)o; (void)s; (void)n; return -ENODEV; }
+static inline int nv_rs_usb_dock_bar_read_block(struct pci_dev *d, int r, u64 o, void *s, size_t n) { (void)d; (void)r; (void)o; (void)s; (void)n; return -ENODEV; }
+#else
+#include "usb_dock_adapter.h"
+#endif
+static int nv_rs_pci_usb_rw(struct nv_rs_pci *p, int res, u64 off, u32 *v, bool write);
 
 /* Linux resource index of GPU BAR `bar`: 0 is BAR0 (registers), 1 is BAR1 (the video memory
  * aperture), 2 is BAR3 (the instance memory window). A 64-bit BAR takes two resource slots, so the
@@ -170,6 +184,8 @@ struct nv_rs_pci {
     resource_size_t bar1_length;
     void __iomem *bar1_wc;
     resource_size_t bar1_wc_length;
+    bool usb_wc;                /* USB: the write-combined BAR1 range, written by dock streams */
+    u64 usb_wc_off;
     struct mutex access;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
@@ -188,6 +204,12 @@ struct nv_rs_pci {
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
+    /* GPU behind the USB dock: no BAR is mapped, register words go over USB. */
+    bool usb;
+    struct nv_rs_dock_stage stage;
+    bool usb_bar2;
+    bool usb_bar1;
+    u64 usb_bar1_off;
 #ifndef NV_RS_PCI_HOST_FIXTURE
     struct task_struct *pm_resuming_task;
     struct task_struct *pm_resuming_rt_task;
@@ -228,7 +250,7 @@ static void nv_rs_pci_release(struct kref *ref)
     if (p->bar2) pci_iounmap(p->pdev, p->bar2);
     if (p->bar1_wc) iounmap(p->bar1_wc);
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
-    pci_iounmap(p->pdev, p->bar0);
+    if (p->bar0) pci_iounmap(p->pdev, p->bar0);
     pci_disable_device(p->pdev);
     pci_release_region(p->pdev, 0);
     if (p->retained_dma) {
@@ -245,6 +267,10 @@ static void nv_rs_pci_release(struct kref *ref)
                  p->devinit_dma_retained ? "Devinit" : "Retained");
     }
     pci_dev_put(p->pdev);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    kvfree(p->stage.wc);
+    vfree(p->stage.buf);
+#endif
     kfree(p);
     if (pinned)
         module_put(THIS_MODULE);
@@ -609,7 +635,9 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
      * Mirrors Linux PCI ReBAR expansion before pci_enable_device_mem() / BAR1 mapping,
      * but refuses to disable PCI_COMMAND_MEMORY or release BAR1 when the GPU is the primary
      * boot display device or a child resource (e.g. simpledrm/efifb framebuffer) claims BAR1/BAR3. */
-    if (enable_resizable_bar) {
+    if (enable_resizable_bar && nv_rs_usb_dock_is(pdev))
+        pr_info("nvidia_rs: %s: skipping BAR1 ReBAR expansion (GPU behind the USB dock)\n", pci_name(pdev));
+    else if (enable_resizable_bar) {
         bool skip_rebar = false;
         bool sriov_layout_err = false;
 #if !defined(NV_RS_PCI_HOST_FIXTURE)
@@ -979,8 +1007,11 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     error = pci_request_region(pdev, 0, "nvidia_rs");
     if (error) goto fail_enable;
     p->length = pci_resource_len(pdev, 0);
-    p->bar0 = pci_iomap(pdev, 0, 0);
-    if (!p->bar0) { error = -ENOMEM; goto fail_region; }
+    p->usb = nv_rs_usb_dock_is(pdev);
+    if (!p->usb) {
+        p->bar0 = pci_iomap(pdev, 0, 0);
+        if (!p->bar0) { error = -ENOMEM; goto fail_region; }
+    }
     /* Matches original probe's conservative initial addressability. A chip/HAL
      * must request a proven wider mask before wider DMA addresses are used. */
     error = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
@@ -1006,7 +1037,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     *out = p;
     return 0;
 fail_mapping:
-    pci_iounmap(pdev, p->bar0);
+    if (p->bar0) pci_iounmap(pdev, p->bar0);
 fail_region:
     pci_release_region(pdev, 0);
 fail_enable:
@@ -1369,10 +1400,172 @@ static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool wr
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (p->length < 4 || offset > p->length - 4) error = -ERANGE;
+    else if (p->usb) error = nv_rs_pci_usb_rw(p, 0, offset, value, write);
     else if (write) writel(*value, p->bar0 + offset);
     else *value = readl(p->bar0 + offset);
     mutex_unlock(&p->access);
     return error;
+}
+static int nv_rs_pci_usb_rw(struct nv_rs_pci *p, int res, u64 off, u32 *v, bool write)
+{
+    return write ? nv_rs_usb_dock_bar_write32(p->pdev, res, off, *v) : nv_rs_usb_dock_bar_read32(p->pdev, res, off, v);
+}
+struct nv_rs_dock_stage *nv_rs_pci_usb_stage(struct nv_rs_pci *p)
+{
+    return &p->stage;
+}
+bool nv_rs_pci_is_usb(struct nv_rs_pci *p) { return p && p->usb; }
+#include "usb_dock_window.inc"
+/* Behind the USB dock: `len` bytes to video memory at `vram_off` through BAR1, which maps
+ * video memory from offset 0 until its block is bound (before GSP-RM). */
+int nv_rs_pci_usb_vram_write(struct nv_rs_pci *p, u64 vram_off, const u8 *src, u64 len)
+{
+    int error;
+    if (!p || !src || ((vram_off | len) & 3)) return -EINVAL;
+    if (!p->usb) return -EOPNOTSUPP;
+    mutex_lock(&p->access);
+    error = nv_rs_pci_is_removed(p) ? -ENODEV :
+            nv_rs_usb_dock_bar_write_block(p->pdev, nv_rs_pci_bar_index(p->pdev, 1), vram_off, src, len);
+    mutex_unlock(&p->access);
+    return error;
+}
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
+/* Queue mappings have absolute BAR offsets. Hold access across the
+ * entire ordered list, including the suspend-sensitive doorbell. */
+int nv_rs_pci_usb_queue(struct nv_rs_pci *p, void *ctx, int (*run)(void *, void *))
+{
+    int rc, res;
+    if (!p || !p->usb || !ctx || !run) return -EINVAL;
+    res = nv_rs_pci_bar_index(p->pdev, 1);
+    if (res < 0) return -ERANGE;
+    mutex_lock(&p->access);
+    rc = nv_rs_pci_is_removed(p) ? -ENODEV :
+         READ_ONCE(p->suspend_dma_revoked) ? -EIO :
+         nv_rs_usb_dock_pipe(p->pdev, 0, pci_resource_len(p->pdev, res),
+                             p->usb_wc_off, p->usb_wc ? p->bar1_wc_length : 0, ctx, run);
+    mutex_unlock(&p->access);
+    return rc;
+}
+/* The dock's SRAM: the GPU's only system memory behind the USB dock (usb_dock_adapter.h layout). */
+int nv_rs_pci_usb_pipe(struct nv_rs_pci *p, void *ctx, int (*run)(void *, void *))
+{
+    if (!p || !p->usb || !ctx || !run) return -EINVAL;
+    if (!nv_rs_usb_dispatch_limit() && !nv_rs_usb_generic())
+        return nv_rs_pci_is_removed(p) ? -ENODEV : nv_rs_usb_dock_pipe(p->pdev, 0, 0, 0, 0, ctx, run);
+    mutex_lock(&p->access);
+    /* A postlude may publish an application queue. Match the queue
+     * submission guard while holding the same PCI access mutex. */
+    int rc = nv_rs_pci_is_removed(p) || !p->usb_wc ? -ENODEV :
+        nv_rs_usb_postlude() && nv_rs_pci_is_suspend_dma_revoked(p) ? -EIO :
+        nv_rs_usb_dock_pipe(p->pdev, p->usb_wc_off, p->bar1_wc_length, 0, 0, ctx, run);
+    mutex_unlock(&p->access);
+    return rc;
+}
+int nv_rs_pci_usb_sram_write(struct nv_rs_pci *p, u32 off, const u8 *src, u64 len)
+{
+    if (!p || !src || !p->usb) return -EINVAL;
+    return nv_rs_pci_is_removed(p) ? -ENODEV : nv_rs_usb_dock_sram_write(p->pdev, off, src, len);
+}
+int nv_rs_pci_usb_sram_read(struct nv_rs_pci *p, u32 off, u8 *dst, u64 len)
+{
+    if (!p || !dst || !p->usb) return -EINVAL;
+    return nv_rs_pci_is_removed(p) ? -ENODEV : nv_rs_usb_dock_sram_read(p->pdev, off, dst, len);
+}
+int nv_rs_pci_usb_sram_read_begin(struct nv_rs_pci *p, u32 off, u64 len)
+{
+    if (!p || !p->usb) return -EINVAL;
+    return nv_rs_pci_is_removed(p) ? -ENODEV : nv_rs_usb_dock_sram_read_begin(p->pdev, off, len);
+}
+int nv_rs_pci_usb_sram_read_finish(struct nv_rs_pci *p, u32 off, u8 *dst, u64 len, bool go)
+{
+    if (!p || !p->usb) return -EINVAL;
+    return nv_rs_usb_dock_sram_read_finish(p->pdev, off, dst, len, go);
+}
+int nv_rs_pci_usb_msi_arm(struct nv_rs_pci *p, bool on)
+{
+    if (!p || !p->usb) return -EINVAL;
+    return nv_rs_pci_is_removed(p) ? -ENODEV : nv_rs_usb_dock_msi_arm(p->pdev, on);
+}
+#endif
+/* Behind the USB dock: one 32-bit access at `off` from the start of BAR `bar` (0 or 1), with no
+ * window mapped. */
+int nv_rs_pci_usb_bar_rw32(struct nv_rs_pci *p, int bar, u64 off, u32 *v, bool write)
+{
+    int error, res;
+    if (!p || !v || !p->usb || (off & 3) || (bar != 0 && bar != 1)) return -EINVAL;
+    res = nv_rs_pci_bar_index(p->pdev, bar);
+    if (res < 0 || off > ~(u64)0 - 4 || off + 4 > pci_resource_len(p->pdev, res)) return -ERANGE;
+    mutex_lock(&p->access);
+    error = nv_rs_pci_is_removed(p) ? -ENODEV : nv_rs_pci_usb_rw(p, res, off, v, write);
+    mutex_unlock(&p->access);
+    return error;
+}
+enum nv_rs_usb_wc_kind {
+    USB_WC_WORDS, USB_WC_FILL, USB_WC_VRAM_PTES, USB_WC_SYSMEM_PTES,
+    USB_WC_READ, USB_WC_READ_BLOCK, USB_BAR1_ZERO, USB_WC_MAP
+};
+
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
+struct nv_rs_usb_window {
+    struct nv_rs_pci *pci;
+    struct pci_dev *dev;
+    bool (*removed)(struct nv_rs_pci *);
+    int (*read)(struct pci_dev *, int, u64, u32 *);
+    int (*receive)(struct pci_dev *, int, u64, void *, size_t);
+    int (*send)(struct pci_dev *, int, u64, const void *, size_t);
+    void *(*alloc)(size_t);
+    void (*release)(const void *);
+    u64 size, base, length;
+    int res;
+    bool mapped;
+};
+extern int nv_rs_usb_window(struct nv_rs_usb_window *, u32, u64, u64, void *, u64, u64, u64);
+
+static void *nv_rs_pci_window_alloc(size_t bytes)
+{
+    return kvmalloc(bytes, GFP_KERNEL);
+}
+#endif
+
+static int nv_rs_pci_usb_window(struct nv_rs_pci *p, u64 rel, u64 bytes, enum nv_rs_usb_wc_kind kind,
+                                const void *buf, u64 value, u64 step, u64 flags)
+{
+#if defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_EDU)
+    (void)p; (void)rel; (void)bytes; (void)kind; (void)buf; (void)value; (void)step; (void)flags;
+    return -ENODEV;
+#else
+    struct nv_rs_usb_window window = {
+        .pci = p, .dev = p->pdev, .removed = nv_rs_pci_is_removed,
+        .read = nv_rs_usb_dock_bar_read32, .receive = nv_rs_usb_dock_bar_read_block,
+        .send = nv_rs_usb_dock_bar_write_block, .alloc = nv_rs_pci_window_alloc, .release = kvfree,
+    };
+    int rc;
+
+    mutex_lock(&p->access);
+    window.res = nv_rs_pci_bar_index(p->pdev, 1);
+    window.size = pci_resource_len(p->pdev, window.res);
+    window.base = p->usb_wc_off;
+    window.length = p->bar1_wc_length;
+    window.mapped = p->usb_wc;
+    rc = nv_rs_usb_window(&window, kind, rel, bytes, (void *)buf, value, step, flags);
+    p->usb_wc_off = window.base;
+    p->bar1_wc_length = window.length;
+    p->usb_wc = window.mapped;
+    mutex_unlock(&p->access);
+    return rc;
+#endif
+}
+
+int nv_rs_pci_usb_wc_read32(struct nv_rs_pci *p, u64 rel, u32 *value)
+{
+    if (!p || !value || !p->usb || (rel & 3)) return -EINVAL;
+    return nv_rs_pci_usb_window(p, rel, 4, USB_WC_READ, value, 0, 0, 0);
+}
+
+int nv_rs_pci_usb_wc_block(struct nv_rs_pci *p, u64 rel, void *buf, u64 n, bool write)
+{
+    if (!p || !buf || !p->usb || ((rel | n) & 3)) return -EINVAL;
+    return nv_rs_pci_usb_window(p, rel, n, write ? USB_WC_WORDS : USB_WC_READ_BLOCK, buf, 0, 0, 0);
 }
 /* Direct bring-up only: map the first `bytes` of the BAR2 aperture (PCI
  * resource 3 on these GPUs). Uncached, not write-combined, so no flush is
@@ -1388,11 +1581,14 @@ int nv_rs_pci_bar2_map(struct nv_rs_pci *p, u64 bytes)
     bar3 = nv_rs_pci_bar_index(p->pdev, 2);
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
-    else if (p->bar2) error = -EBUSY;
+    else if (p->bar2 || p->usb_bar2) error = -EBUSY;
     else if (!(pci_resource_flags(p->pdev, bar3) & IORESOURCE_MEM) ||
              !pci_resource_start(p->pdev, bar3) || pci_resource_len(p->pdev, bar3) < bytes)
         error = -ENXIO;
-    else {
+    else if (p->usb) {
+        p->usb_bar2 = true;
+        p->bar2_length = bytes;
+    } else {
         p->bar2 = pci_iomap(p->pdev, bar3, bytes);
         if (!p->bar2) error = -ENOMEM;
         else p->bar2_length = bytes;
@@ -1407,6 +1603,7 @@ void nv_rs_pci_bar2_unmap(struct nv_rs_pci *p)
     mutex_lock(&p->access);
     if (p->bar2) pci_iounmap(p->pdev, p->bar2);
     p->bar2 = NULL;
+    p->usb_bar2 = false;
     p->bar2_length = 0;
     mutex_unlock(&p->access);
 }
@@ -1416,8 +1613,9 @@ static int nv_rs_pci_bar2_access(struct nv_rs_pci *p, u64 offset, u32 *value, bo
     if (!p || !value || (offset & 3)) return -EINVAL;
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
-    else if (!p->bar2) error = -ENXIO;
+    else if (!p->bar2 && !p->usb_bar2) error = -ENXIO;
     else if (p->bar2_length < 4 || offset > p->bar2_length - 4) error = -ERANGE;
+    else if (p->usb) error = nv_rs_pci_usb_rw(p, nv_rs_pci_bar_index(p->pdev, 2), offset, value, write);
     else if (write) writel(*value, p->bar2 + offset);
     else *value = readl(p->bar2 + offset);
     mutex_unlock(&p->access);
@@ -1457,12 +1655,16 @@ int nv_rs_pci_bar1_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
 #else
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
-    else if (p->bar1) error = -EBUSY;
+    else if (p->bar1 || p->usb_bar1) error = -EBUSY;
     else if (!(pci_resource_flags(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) & IORESOURCE_MEM) ||
              !pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) || pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) < bytes ||
              offset > pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) - bytes)
         error = -ENXIO;
-    else {
+    else if (p->usb) {
+        p->usb_bar1 = true;
+        p->usb_bar1_off = offset;
+        p->bar1_length = bytes;
+    } else {
         p->bar1 = pci_iomap_range(p->pdev, nv_rs_pci_bar_index(p->pdev, 1), offset, bytes);
         if (!p->bar1) error = -ENOMEM;
         else p->bar1_length = bytes;
@@ -1477,6 +1679,7 @@ void nv_rs_pci_bar1_unmap(struct nv_rs_pci *p)
     mutex_lock(&p->access);
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     p->bar1 = NULL;
+    p->usb_bar1 = false;
     p->bar1_length = 0;
     mutex_unlock(&p->access);
 }
@@ -1486,8 +1689,9 @@ static int nv_rs_pci_bar1_access(struct nv_rs_pci *p, u64 offset, u32 *value, bo
     if (!p || !value || (offset & 3)) return -EINVAL;
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
-    else if (!p->bar1) error = -ENXIO;
+    else if (!p->bar1 && !p->usb_bar1) error = -ENXIO;
     else if (p->bar1_length < 4 || offset > p->bar1_length - 4) error = -ERANGE;
+    else if (p->usb) error = nv_rs_pci_usb_rw(p, nv_rs_pci_bar_index(p->pdev, 1), p->usb_bar1_off + offset, value, write);
     else if (write) writel(*value, p->bar1 + offset);
     else *value = readl(p->bar1 + offset);
     mutex_unlock(&p->access);
@@ -1515,6 +1719,7 @@ int nv_rs_pci_bar1_zero_wc(struct nv_rs_pci *p, u64 offset, u64 bytes)
 #if defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_EDU)
     return -ENODEV;
 #else
+    if (p->usb) return nv_rs_pci_usb_window(p, offset, bytes, USB_BAR1_ZERO, NULL, 0, 0, 0);
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p))
         err = -ENODEV;
@@ -1596,6 +1801,7 @@ int nv_rs_pci_bar1_zero(struct nv_rs_pci *p, u64 offset, u64 bytes)
 
     if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
     if (nv_rs_pci_is_removed(p)) return -ENODEV;
+    if (p->usb) return nv_rs_pci_usb_window(p, offset, bytes, USB_BAR1_ZERO, NULL, 0, 0, 0);
     if (!(pci_resource_flags(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) & IORESOURCE_MEM) ||
         !pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) || pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) < bytes ||
         offset > pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) - bytes)
@@ -1619,6 +1825,7 @@ int nv_rs_pci_bar1_wc_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
     int error = 0;
 
     if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
+    if (p->usb) return nv_rs_pci_usb_window(p, offset, bytes, USB_WC_MAP, NULL, 0, 0, 0);
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (p->bar1_wc) error = -EBUSY;
@@ -1643,12 +1850,14 @@ void nv_rs_pci_bar1_wc_unmap(struct nv_rs_pci *p)
     if (p->bar1_wc) iounmap(p->bar1_wc);
     p->bar1_wc = NULL;
     p->bar1_wc_length = 0;
+    p->usb_wc = false;
     mutex_unlock(&p->access);
 #endif
 }
 int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *p, u64 rel_off, u64 *value)
 {
     if (!p || !value || (rel_off & 7)) return -EINVAL;
+    if (p->usb) return nv_rs_pci_usb_window(p, rel_off, 8, USB_WC_READ, value, 0, 0, 0);
     if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
     if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) return -ERANGE;
     {
@@ -1662,6 +1871,10 @@ int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *p, u64 rel_off, u64 *value)
 int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *p, u64 rel_off, u64 value)
 {
     if (!p || (rel_off & 7)) return -EINVAL;
+    if (p->usb) {
+        u32 w[2] = { (u32)value, (u32)(value >> 32) };
+        return nv_rs_pci_usb_window(p, rel_off, 8, USB_WC_WORDS, w, 0, 0, 0);
+    }
     if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
     if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) return -ERANGE;
     {
@@ -1676,6 +1889,7 @@ int nv_rs_pci_bar1_wc_write_words(struct nv_rs_pci *p, u64 rel_off, const u32 *w
 {
     u32 i;
     if (!p || !words || (rel_off & 3)) return -EINVAL;
+    if (p->usb) return nv_rs_pci_usb_window(p, rel_off, (u64)count * 4, USB_WC_WORDS, words, 0, 0, 0);
     if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
     if (rel_off > p->bar1_wc_length || (u64)count * 4 > p->bar1_wc_length - rel_off)
         return -ERANGE;
@@ -1691,6 +1905,7 @@ int nv_rs_pci_bar1_wc_fill32(struct nv_rs_pci *p, u64 rel_off, u32 value, u32 co
 {
     u32 i;
     if (!p || (rel_off & 3)) return -EINVAL;
+    if (p->usb) return nv_rs_pci_usb_window(p, rel_off, (u64)count * 4, USB_WC_FILL, NULL, value, 0, 0);
     if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
     if (rel_off > p->bar1_wc_length || (u64)count * 4 > p->bar1_wc_length - rel_off)
         return -ERANGE;
@@ -1717,6 +1932,8 @@ int nv_rs_pci_bar1_wc_write_vram_ptes(struct nv_rs_pci *p, u64 rel_off, u64 phys
 {
     u32 i;
     if (!p || (rel_off & 7)) return -EINVAL;
+    if (p->usb)
+        return nv_rs_pci_usb_window(p, rel_off, (u64)count * 8, USB_WC_VRAM_PTES, NULL, phys_start, step_bytes, flags);
     if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
     if (rel_off > p->bar1_wc_length || (u64)count * 8 > p->bar1_wc_length - rel_off)
         return -ERANGE;
@@ -1736,6 +1953,8 @@ int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *p, u64 rel_off, const 
 {
     u32 i;
     if (!p || !dmas || (rel_off & 7)) return -EINVAL;
+    if (p->usb)
+        return nv_rs_pci_usb_window(p, rel_off, (u64)count * 8, USB_WC_SYSMEM_PTES, dmas, 0, 0, flags);
     if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
     if (rel_off > p->bar1_wc_length || (u64)count * 8 > p->bar1_wc_length - rel_off)
         return -ERANGE;
@@ -1768,6 +1987,8 @@ int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u3
         error = -EIO;
     else if (p->length < 4 || offset > p->length - 4)
         error = -ERANGE;
+    else if (p->usb)
+        error = nv_rs_pci_usb_rw(p, 0, offset, &value, true);
     else
         writel(value, p->bar0 + offset);
     mutex_unlock(&p->access);
@@ -1827,11 +2048,15 @@ int nv_rs_pci_bar0_read64(struct nv_rs_pci *p, u64 offset, u64 *value)
     int error = 0;
     if (!p || !value || (offset & 3)) return -EINVAL;
     mutex_lock(&p->access);
-    if (nv_rs_pci_is_removed(p) || !p->bar0)
+    if (nv_rs_pci_is_removed(p) || (!p->bar0 && !p->usb))
         error = -ENODEV;
     else if (p->length < 8 || offset > p->length - 8)
         error = -ERANGE;
-    else {
+    else if (p->usb) {
+        u32 lo = 0, hi = 0;
+        error = nv_rs_pci_usb_rw(p, 0, offset, &lo, false) ?: nv_rs_pci_usb_rw(p, 0, offset + 4, &hi, false);
+        *value = (u64)lo | ((u64)hi << 32);
+    } else {
         char __iomem *src = (char __iomem *)p->bar0 + offset;
         u32 lo = readl(src);
         u32 hi = readl(src + 4);
@@ -1845,11 +2070,14 @@ int nv_rs_pci_bar0_write64(struct nv_rs_pci *p, u64 offset, u64 value)
     int error = 0;
     if (!p || (offset & 3)) return -EINVAL;
     mutex_lock(&p->access);
-    if (nv_rs_pci_is_removed(p) || !p->bar0)
+    if (nv_rs_pci_is_removed(p) || (!p->bar0 && !p->usb))
         error = -ENODEV;
     else if (p->length < 8 || offset > p->length - 8)
         error = -ERANGE;
-    else {
+    else if (p->usb) {
+        u32 lo = (u32)value, hi = (u32)(value >> 32);
+        error = nv_rs_pci_usb_rw(p, 0, offset, &lo, true) ?: nv_rs_pci_usb_rw(p, 0, offset + 4, &hi, true);
+    } else {
         char __iomem *dst = (char __iomem *)p->bar0 + offset;
         writel((u32)value, dst);
         writel((u32)(value >> 32), dst + 4);
@@ -1865,11 +2093,17 @@ int nv_rs_pci_bar0_is_zero64(struct nv_rs_pci *p, u64 offset, u32 count, bool *a
     *all_zero = true;
     if (count == 0) return 0;
     mutex_lock(&p->access);
-    if (nv_rs_pci_is_removed(p) || !p->bar0)
+    if (nv_rs_pci_is_removed(p) || (!p->bar0 && !p->usb))
         error = -ENODEV;
     else if (offset > p->length || (u64)count * 8 > p->length - offset)
         error = -ERANGE;
-    else {
+    else if (p->usb) {
+        for (i = 0; i < 2 * count && !error; i++) {
+            u32 w = 0;
+            error = nv_rs_pci_usb_rw(p, 0, offset + 4 * i, &w, false);
+            if (!error && w) { *all_zero = false; break; }
+        }
+    } else {
         char __iomem *src = (char __iomem *)p->bar0 + offset;
         for (i = 0; i < count; i++) {
             if (readl(src + 8 * i) != 0 || readl(src + 8 * i + 4) != 0) {
@@ -1887,11 +2121,13 @@ int nv_rs_pci_bar0_fill32(struct nv_rs_pci *p, u64 offset, u32 value, u32 count)
     int error = 0;
     if (!p || (offset & 3)) return -EINVAL;
     mutex_lock(&p->access);
-    if (nv_rs_pci_is_removed(p) || !p->bar0)
+    if (nv_rs_pci_is_removed(p) || (!p->bar0 && !p->usb))
         error = -ENODEV;
     else if (offset > p->length || (u64)count * 4 > p->length - offset)
         error = -ERANGE;
-    else {
+    else if (p->usb) {
+        error = nv_rs_usb_dock_bar_fill32(p->pdev, offset, value, count);
+    } else {
         char __iomem *dst = (char __iomem *)p->bar0 + offset;
         for (i = 0; i < count; i++) {
             writel(value, dst + 4 * i);
@@ -1911,11 +2147,17 @@ int nv_rs_pci_bar0_write_vram_ptes(struct nv_rs_pci *p, u64 offset, u64 phys_sta
     int error = 0;
     if (!p || (offset & 7)) return -EINVAL;
     mutex_lock(&p->access);
-    if (nv_rs_pci_is_removed(p) || !p->bar0)
+    if (nv_rs_pci_is_removed(p) || (!p->bar0 && !p->usb))
         error = -ENODEV;
     else if (offset > p->length || (u64)count * 8 > p->length - offset)
         error = -ERANGE;
-    else {
+    else if (p->usb) {
+        for (i = 0; i < count && !error; i++) {
+            u64 pte = ((phys_start + (u64)i * step_bytes) >> 4) | flags;
+            u32 lo = (u32)pte, hi = (u32)(pte >> 32);
+            error = nv_rs_pci_usb_rw(p, 0, offset + 8 * i, &lo, true) ?: nv_rs_pci_usb_rw(p, 0, offset + 8 * i + 4, &hi, true);
+        }
+    } else {
         char __iomem *dst = (char __iomem *)p->bar0 + offset;
         for (i = 0; i < count; i++) {
             u64 pa = phys_start + (u64)i * step_bytes;
@@ -1934,11 +2176,17 @@ int nv_rs_pci_bar0_write_sysmem_ptes(struct nv_rs_pci *p, u64 offset, const u64 
     int error = 0;
     if (!p || !dmas || (offset & 7)) return -EINVAL;
     mutex_lock(&p->access);
-    if (nv_rs_pci_is_removed(p) || !p->bar0)
+    if (nv_rs_pci_is_removed(p) || (!p->bar0 && !p->usb))
         error = -ENODEV;
     else if (offset > p->length || (u64)count * 8 > p->length - offset)
         error = -ERANGE;
-    else {
+    else if (p->usb) {
+        for (i = 0; i < count && !error; i++) {
+            u64 pte = (dmas[i] >> 4) | flags;
+            u32 lo = (u32)pte, hi = (u32)(pte >> 32);
+            error = nv_rs_pci_usb_rw(p, 0, offset + 8 * i, &lo, true) ?: nv_rs_pci_usb_rw(p, 0, offset + 8 * i + 4, &hi, true);
+        }
+    } else {
         char __iomem *dst = (char __iomem *)p->bar0 + offset;
         for (i = 0; i < count; i++) {
             u64 pte = (dmas[i] >> 4) | flags;
@@ -1964,6 +2212,7 @@ static int nv_rs_pci_irq_access(struct nv_rs_pci *p, u64 offset, u32 *value, boo
     if (!p || !value || (offset & 3)) return -EINVAL;
     if (nv_rs_pci_is_removed(p)) return -ENODEV;
     if (p->length < 4 || offset > p->length - 4) return -ERANGE;
+    if (p->usb) return nv_rs_pci_usb_rw(p, 0, offset, value, write);
     if (write) writel(*value, p->bar0 + offset);
     else *value = readl(p->bar0 + offset);
     return 0;
@@ -2037,7 +2286,6 @@ void nv_rs_pci_pmu_mutex_unlock(struct nv_rs_pci *p, unsigned long flags)
 {
     raw_spin_unlock_irqrestore(&p->pmu_mutex_irq, flags);
 }
-
 
 unsigned long nv_rs_pci_pmu_dmem_lock(struct nv_rs_pci *p)
 {
